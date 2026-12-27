@@ -19,6 +19,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +29,10 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
@@ -40,6 +45,7 @@ import li.mof.kamigura.MarkChapterReadDto
 import li.mof.kamigura.MarkVolumesReadDto
 import li.mof.kamigura.ProgressDto
 import li.mof.kamigura.normalizeKavitaBaseUrl
+import li.mof.kamigura.runCatchingCancellable
 
 private val Context.offlineIssueDataStore by preferencesDataStore("offline_issues")
 
@@ -55,7 +61,10 @@ fun canonicalAccountKey(session: KavitaSession): String {
     return "v2:" + sha256("${authority.length}:$authority${identity.length}:$identity")
 }
 
-internal class UnsupportedOfflineFormatException(message: String) : Exception(message)
+internal class UnsupportedOfflineFormatException(
+    message: String,
+    val reason: String? = null
+) : Exception(message)
 
 class InsufficientOfflineStorageException(message: String) : Exception(message)
 
@@ -211,125 +220,149 @@ class OfflineIssueRepository(context: Context) {
         menuIssueLabel: String? = null
     ): OfflineIssueRecord = withContext(Dispatchers.IO) {
         val key = sessionKey(session)
-        val previous = current(key, chapterId)
-        previous?.let { existing ->
-            if (existing.status in setOf(
-                    OfflineDownloadStatus.Queued,
-                    OfflineDownloadStatus.Downloading,
-                    OfflineDownloadStatus.Ready
-                )) return@withContext existing
-            if (existing.downloadId > 0) manager.remove(existing.downloadId)
-            removeFiles(existing)
-        }
-
-        val root = normalizeKavitaBaseUrl(session.baseUrl)
-        val url = "$root/api/Download/chapter?chapterId=$chapterId"
-        val safeName = "$seriesName - $issueName"
-            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            .take(120)
-            .ifBlank { "issue-$chapterId" }
-        val archive = archiveFile(key, chapterId)
-        archive.delete()
-        OfflinePageIndex.delete(archive)
-        coverFile(key, chapterId).delete()
-        expectedBytes?.takeIf { it > 0 }?.let { bytes ->
-            val available = StatFs(archive.parentFile?.absolutePath ?: appContext.filesDir.absolutePath)
-                .availableBytes
-            if (!hasEnoughOfflineStorage(bytes, available)) {
-                throw InsufficientOfflineStorageException(
-                    "Not enough storage: ${formatBytes(bytes)} download, " +
-                        "${formatBytes(available)} available"
-                )
+        chapterLock(key, chapterId).withLock {
+            val previous = current(key, chapterId)
+            previous?.let { existing ->
+                if (existing.status in setOf(
+                        OfflineDownloadStatus.Queued,
+                        OfflineDownloadStatus.Downloading,
+                        OfflineDownloadStatus.Ready
+                    )) return@withLock existing
+                if (existing.downloadId > 0) manager.remove(existing.downloadId)
+                removeFiles(existing)
             }
-        }
 
-        val request = DownloadManager.Request(Uri.parse(url))
-            .setTitle(safeName)
-            .setDescription("Kamigura issue download")
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalFilesDir(
-                appContext,
-                Environment.DIRECTORY_DOWNLOADS,
-                archive.name
+            val root = normalizeKavitaBaseUrl(session.baseUrl)
+            val url = "$root/api/Download/chapter?chapterId=$chapterId"
+            val safeName = "$seriesName - $issueName"
+                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                .take(120)
+                .ifBlank { "issue-$chapterId" }
+            val archive = archiveFile(key, chapterId)
+            archive.delete()
+            OfflinePageIndex.delete(archive)
+            coverFile(key, chapterId).delete()
+            expectedBytes?.takeIf { it > 0 }?.let { bytes ->
+                val available = StatFs(archive.parentFile?.absolutePath ?: appContext.filesDir.absolutePath)
+                    .availableBytes
+                if (!hasEnoughOfflineStorage(bytes, available)) {
+                    throw InsufficientOfflineStorageException(
+                        "Not enough storage: ${formatBytes(bytes)} download, " +
+                            "${formatBytes(available)} available"
+                    )
+                }
+            }
+
+            val request = DownloadManager.Request(Uri.parse(url))
+                .setTitle(safeName)
+                .setDescription("Kamigura issue download")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalFilesDir(
+                    appContext,
+                    Environment.DIRECTORY_DOWNLOADS,
+                    archive.name
+                )
+            when {
+                session.apiKey.isNotBlank() -> request.addRequestHeader("x-api-key", session.apiKey)
+                session.jwt.isNotBlank() -> request.addRequestHeader("Authorization", "Bearer ${session.jwt}")
+            }
+
+            val downloadId = manager.enqueue(request)
+            val record = OfflineIssueRecord(
+                serverKey = key,
+                accountKey = key,
+                chapterId = chapterId,
+                libraryId = libraryId,
+                seriesId = seriesId,
+                volumeId = volumeId,
+                seriesName = seriesName,
+                issueName = issueName,
+                downloadId = downloadId,
+                archivePath = archive.absolutePath,
+                expectedPageCount = expectedPageCount?.coerceAtLeast(0) ?: 0,
+                localPage = previous?.localPage ?: 0,
+                isNovelEpub = previous?.isNovelEpub ?: false,
+                localBookScrollId = previous?.localBookScrollId,
+                localProgressRevision = previous?.localProgressRevision ?: 0L,
+                serverPageMapVerified = false,
+                progressPending = previous?.progressPending ?: false,
+                markReadPending = previous?.markReadPending ?: false,
+                markUnreadPending = previous?.markUnreadPending ?: false,
+                menuIssueLabel = menuIssueLabel ?: previous?.menuIssueLabel
             )
-        when {
-            session.apiKey.isNotBlank() -> request.addRequestHeader("x-api-key", session.apiKey)
-            session.jwt.isNotBlank() -> request.addRequestHeader("Authorization", "Bearer ${session.jwt}")
+            put(record)
+            record
         }
-
-        val downloadId = manager.enqueue(request)
-        val record = OfflineIssueRecord(
-            serverKey = key,
-            accountKey = key,
-            chapterId = chapterId,
-            libraryId = libraryId,
-            seriesId = seriesId,
-            volumeId = volumeId,
-            seriesName = seriesName,
-            issueName = issueName,
-            downloadId = downloadId,
-            archivePath = archive.absolutePath,
-            expectedPageCount = expectedPageCount?.coerceAtLeast(0) ?: 0,
-            localPage = previous?.localPage ?: 0,
-            isNovelEpub = previous?.isNovelEpub ?: false,
-            localBookScrollId = previous?.localBookScrollId,
-            localProgressRevision = previous?.localProgressRevision ?: 0L,
-            serverPageMapVerified = false,
-            progressPending = previous?.progressPending ?: false,
-            markReadPending = previous?.markReadPending ?: false,
-            markUnreadPending = previous?.markUnreadPending ?: false,
-            menuIssueLabel = menuIssueLabel ?: previous?.menuIssueLabel
-        )
-        put(record)
-        record
     }
+
+    private data class DownloadSnapshot(
+        val status: Int,
+        val downloaded: Long,
+        val total: Long,
+        val reason: Int
+    )
 
     suspend fun reconcile(session: KavitaSession, chapterId: Int): OfflineIssueRecord? =
         withContext(Dispatchers.IO) {
             val key = sessionKey(session)
-            val record = current(key, chapterId) ?: return@withContext null
-            if (record.status == OfflineDownloadStatus.Ready) return@withContext record
-            // Failed transfers may no longer exist in DownloadManager; keep the failure visible.
-            if (record.status == OfflineDownloadStatus.Failed) return@withContext record
-            if (record.status == OfflineDownloadStatus.Unsupported) return@withContext record
-            if (record.status == OfflineDownloadStatus.Removed) return@withContext record
+            chapterLock(key, chapterId).withLock {
+                val record = current(key, chapterId) ?: return@withLock null
+                if (record.status == OfflineDownloadStatus.Ready) return@withLock record
+                // Failed transfers may no longer exist in DownloadManager; keep the failure visible.
+                if (record.status == OfflineDownloadStatus.Failed) return@withLock record
+                if (record.status == OfflineDownloadStatus.Unsupported) return@withLock record
+                if (record.status == OfflineDownloadStatus.Removed) return@withLock record
 
-            val cursor = manager.query(DownloadManager.Query().setFilterById(record.downloadId))
-            cursor.use {
-                if (!it.moveToFirst()) {
-                    remove(session, chapterId)
-                    return@withContext null
+                val snapshot = manager.query(DownloadManager.Query().setFilterById(record.downloadId)).use { cursor ->
+                    if (!cursor.moveToFirst()) {
+                        null
+                    } else {
+                        val status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                        val downloaded = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+                            .coerceAtLeast(0)
+                        val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+                            .coerceAtLeast(0)
+                        val reason = if (status == DownloadManager.STATUS_FAILED) {
+                            cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
+                        } else {
+                            0
+                        }
+                        DownloadSnapshot(
+                            status = status,
+                            downloaded = downloaded,
+                            total = total,
+                            reason = reason
+                        )
+                    }
                 }
-                val status = it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-                val downloaded = it.getLong(it.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
-                    .coerceAtLeast(0)
-                val total = it.getLong(it.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
-                    .coerceAtLeast(0)
-                when (status) {
+                if (snapshot == null) {
+                    removeUnlocked(key, chapterId)
+                    return@withLock null
+                }
+                when (snapshot.status) {
                     DownloadManager.STATUS_PENDING, DownloadManager.STATUS_PAUSED -> update(record.copy(
                         status = OfflineDownloadStatus.Queued,
-                        downloadedBytes = downloaded,
-                        totalBytes = total,
+                        downloadedBytes = snapshot.downloaded,
+                        totalBytes = snapshot.total,
                         errorMessage = null
                     ))
                     DownloadManager.STATUS_RUNNING -> update(record.copy(
                         status = OfflineDownloadStatus.Downloading,
-                        downloadedBytes = downloaded,
-                        totalBytes = total,
+                        downloadedBytes = snapshot.downloaded,
+                        totalBytes = snapshot.total,
                         errorMessage = null
                     ))
                     DownloadManager.STATUS_SUCCESSFUL -> prepareDownloadedFile(
-                        record.copy(downloadedBytes = downloaded, totalBytes = total)
+                        record.copy(downloadedBytes = snapshot.downloaded, totalBytes = snapshot.total)
                     )
                     DownloadManager.STATUS_FAILED -> {
-                        val reason = it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
                         manager.remove(record.downloadId)
                         removeFiles(record)
                         update(record.copy(
                             status = OfflineDownloadStatus.Failed,
-                            downloadedBytes = downloaded,
-                            totalBytes = total,
-                            errorMessage = downloadFailureMessage(reason)
+                            downloadedBytes = snapshot.downloaded,
+                            totalBytes = snapshot.total,
+                            errorMessage = downloadFailureMessage(snapshot.reason)
                         ))
                     }
                     else -> record
@@ -342,7 +375,7 @@ class OfflineIssueRepository(context: Context) {
             val reconciled = reconcile(session, chapterId) ?: return@withContext null
             if (reconciled.status != OfflineDownloadStatus.Ready) return@withContext null
             val archive = File(reconciled.archivePath)
-            val chapter = OfflinePageIndex.read(archive, reconciled) ?: runCatching {
+            val chapter = OfflinePageIndex.read(archive, reconciled) ?: runCatchingCancellable {
                 val stamp = OfflineArchiveStamp.read(archive)
                 val context = currentCoroutineContext()
                 inspectOfflineFile(archive, reconciled) { context.ensureActive() }.also { savePageIndex(archive, stamp, it) }
@@ -350,10 +383,16 @@ class OfflineIssueRepository(context: Context) {
                 .onFailure { KamiguraLog.w("Could not inspect local offline chapter $chapterId.", it) }
                 .getOrNull()
             if (chapter == null || chapter.pages.isEmpty()) {
-                update(reconciled.copy(
-                    status = OfflineDownloadStatus.Failed,
-                    errorMessage = "Offline file is missing or unsupported"
-                ))
+                mutateRecord(sessionKey(session), chapterId) { current ->
+                    if (current.status != OfflineDownloadStatus.Ready) {
+                        current
+                    } else {
+                        current.copy(
+                            status = OfflineDownloadStatus.Failed,
+                            errorMessage = "Offline file is missing or unsupported"
+                        )
+                    }
+                }
                 return@withContext null
             }
             chapter
@@ -378,7 +417,7 @@ class OfflineIssueRepository(context: Context) {
             .filter { it.accountKey == key && it.status == OfflineDownloadStatus.Ready }
             .forEach { record ->
                 if (record.localCoverFile() != null) return@forEach
-                runCatching {
+                runCatchingCancellable {
                     val archive = File(record.archivePath)
                     val context = currentCoroutineContext()
                     val chapter = inspectOfflineFile(archive, record) { context.ensureActive() }
@@ -386,7 +425,13 @@ class OfflineIssueRepository(context: Context) {
                 }.onFailure {
                     KamiguraLog.w("Could not create local cover for chapter ${record.chapterId}.", it)
                 }.getOrNull()?.let { cover ->
-                    update(record.copy(coverPath = cover.absolutePath))
+                    mutateRecord(key, record.chapterId) { current ->
+                        if (current.status != OfflineDownloadStatus.Ready) {
+                            current
+                        } else {
+                            current.copy(coverPath = cover.absolutePath)
+                        }
+                    }
                 }
             }
     }
@@ -521,8 +566,14 @@ class OfflineIssueRepository(context: Context) {
 
     suspend fun remove(session: KavitaSession, chapterId: Int) = withContext(Dispatchers.IO) {
         val key = sessionKey(session)
+        chapterLock(key, chapterId).withLock {
+            removeUnlocked(key, chapterId)
+        }
+    }
+
+    private suspend fun removeUnlocked(key: String, chapterId: Int) {
         bookmarks.clear(key, chapterId)
-        val record = current(key, chapterId) ?: return@withContext
+        val record = current(key, chapterId) ?: return
         if (record.downloadId > 0) manager.remove(record.downloadId)
         removeFiles(record)
         appContext.offlineIssueDataStore.edit { preferences ->
@@ -548,41 +599,45 @@ class OfflineIssueRepository(context: Context) {
     }
 
     private suspend fun prepareDownloadedFile(record: OfflineIssueRecord): OfflineIssueRecord {
-        return runCatching {
-            val archive = File(record.archivePath)
-            require(archive.isFile) { "Downloaded file was not found" }
-            val stamp = OfflineArchiveStamp.read(archive)
-            val context = currentCoroutineContext()
-            val chapter = inspectOfflineFile(archive, record) { context.ensureActive() }
-            require(chapter.pages.isNotEmpty()) { "This downloaded format is not supported for offline reading" }
-            require(chapter.novelBook != null || record.expectedPageCount <= 0 || chapter.pages.size == record.expectedPageCount) {
-                "Downloaded file is incomplete (${chapter.pages.size}/${record.expectedPageCount} pages)"
+        return prepareSemaphore.withPermit {
+            runCatchingCancellable {
+                val archive = File(record.archivePath)
+                require(archive.isFile) { "Downloaded file was not found" }
+                val stamp = OfflineArchiveStamp.read(archive)
+                val context = currentCoroutineContext()
+                val chapter = inspectOfflineFile(archive, record) { context.ensureActive() }
+                require(chapter.pages.isNotEmpty()) { "This downloaded format is not supported for offline reading" }
+                require(chapter.novelBook != null || record.expectedPageCount <= 0 || chapter.pages.size == record.expectedPageCount) {
+                    "Downloaded file is incomplete (${chapter.pages.size}/${record.expectedPageCount} pages)"
+                }
+                val coverPath = runCatchingCancellable {
+                    // Persist a small local cover so the Downloaded shelf still has artwork when Coil's online cache is gone.
+                    createLocalCover(record, chapter)?.absolutePath
+                }.onFailure {
+                    KamiguraLog.w("Could not create local cover after download for chapter ${record.chapterId}.", it)
+                }.getOrNull().orEmpty()
+                savePageIndex(archive, stamp, chapter)
+                update(record.copy(
+                    status = OfflineDownloadStatus.Ready,
+                    pageCount = chapter.pages.size,
+                    isNovelEpub = chapter.novelBook != null,
+                    serverPageMapVerified = chapter.novelBook?.serverPageMapVerified ?: true,
+                    coverPath = coverPath,
+                    errorMessage = null
+                ))
+            }.getOrElse { error ->
+                val reason = (error as? UnsupportedOfflineFormatException)?.reason
+                val reasonSuffix = if (reason != null) " [$reason]" else ""
+                KamiguraLog.w("Could not prepare offline issue for chapter ${record.chapterId}$reasonSuffix.", error)
+                update(record.copy(
+                    status = if (error is UnsupportedOfflineFormatException) {
+                        OfflineDownloadStatus.Unsupported
+                    } else {
+                        OfflineDownloadStatus.Failed
+                    },
+                    errorMessage = error.message ?: "Could not prepare offline issue"
+                ))
             }
-            val coverPath = runCatching {
-                // Persist a small local cover so the Downloaded shelf still has artwork when Coil's online cache is gone.
-                createLocalCover(record, chapter)?.absolutePath
-            }.onFailure {
-                KamiguraLog.w("Could not create local cover after download for chapter ${record.chapterId}.", it)
-            }.getOrNull().orEmpty()
-            savePageIndex(archive, stamp, chapter)
-            update(record.copy(
-                status = OfflineDownloadStatus.Ready,
-                pageCount = chapter.pages.size,
-                isNovelEpub = chapter.novelBook != null,
-                serverPageMapVerified = chapter.novelBook?.serverPageMapVerified ?: true,
-                coverPath = coverPath,
-                errorMessage = null
-            ))
-        }.getOrElse { error ->
-            KamiguraLog.w("Could not prepare offline issue for chapter ${record.chapterId}.", error)
-            update(record.copy(
-                status = if (error is UnsupportedOfflineFormatException) {
-                    OfflineDownloadStatus.Unsupported
-                } else {
-                    OfflineDownloadStatus.Failed
-                },
-                errorMessage = error.message ?: "Could not prepare offline issue"
-            ))
         }
     }
 
@@ -681,12 +736,16 @@ class OfflineIssueRepository(context: Context) {
 
     private fun inspectArchive(file: File, record: OfflineIssueRecord, ensureActive: () -> Unit): OfflineChapter {
         ZipFile(file).use { zip ->
-            val budget = EpubInspectionBudget(zip, ensureActive)
-            zip.getEntry("mimetype")?.let {
-                val value = budget.read("mimetype", 64).toString(Charsets.UTF_8).trim()
+            val mimetypeEntry = zip.getEntry("mimetype")
+            if (mimetypeEntry != null && !mimetypeEntry.isDirectory) {
+                val value = readEntryBytesBounded(zip, mimetypeEntry, 64, ensureActive)
+                    .toString(Charsets.UTF_8)
+                    .trim()
                 if (value == "application/epub+zip") {
-                    try { return inspectImageEpub(zip, file, record, budget) }
-                    catch (_: UnsupportedOfflineFormatException) {
+                    val budget = EpubInspectionBudget(zip, ensureActive)
+                    try {
+                        return inspectImageEpub(zip, file, record, budget, ensureActive)
+                    } catch (_: UnsupportedOfflineFormatException) {
                         val parsed = OfflineNovelEpub.inspect(zip, file, record.expectedPageCount, budget)
                         val book = parsed.copy(serverPageMapVerified = parsed.serverPageMapVerified || (record.isNovelEpub && record.serverPageMapVerified))
                         val novelRecord = record.copy(isNovelEpub = true, serverPageMapVerified = book.serverPageMapVerified)
@@ -696,17 +755,44 @@ class OfflineIssueRepository(context: Context) {
                     }
                 }
             }
-            val candidates = zip.entries().asSequence()
-                .filter { entry ->
-                    !entry.isDirectory && entry.name.substringAfterLast('.', "").lowercase() in imageExtensions
+            val names = HashSet<String>()
+            val candidates = ArrayList<ZipEntry>()
+            var entryCount = 0
+            val zipEntries = zip.entries()
+            while (zipEntries.hasMoreElements()) {
+                ensureActive()
+                if (Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException()
+                val entry = zipEntries.nextElement()
+                if (++entryCount > MaxCbzEntries || !names.add(entry.name)) {
+                    throw UnsupportedOfflineFormatException(
+                        "Offline archive contains too many or duplicate entries",
+                        "cbz-entry-limit"
+                    )
                 }
-                .sortedWith { left, right -> compareNaturalFileNames(left.name, right.name) }
-                .toList()
+                if (!entry.isDirectory && entry.name.substringAfterLast('.', "").lowercase() in imageExtensions) {
+                    candidates += entry
+                }
+            }
+            candidates.sortWith { left, right -> compareNaturalFileNames(left.name, right.name) }
+            var totalScannedBytes = 0L
             val entries = candidates.mapNotNull { entry ->
-                budget.checkActive()
-                val bytes = budget.read(entry.name, 24 * 1024 * 1024)
+                ensureActive()
+                if (Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException()
                 val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                zip.getInputStream(entry).use { raw ->
+                    BoundedCancelableInputStream(raw, MaxArchiveImageEntryBytes.toLong(), ensureActive) { count ->
+                        totalScannedBytes += count
+                        if (totalScannedBytes > MaxImageArchiveTotalBytes) {
+                            throw UnsupportedOfflineFormatException(
+                                "Offline archive exceeds image scan limit",
+                                "cbz-scan-limit"
+                            )
+                        }
+                    }.use { bounded ->
+                        BitmapFactory.decodeStream(bounded, null, options)
+                        bounded.throwIfFailed()
+                    }
+                }
                 if (options.outWidth <= 0 || options.outHeight <= 0) return@mapNotNull null
                 val (width, height) = options.outWidth to options.outHeight
                 Triple(entry, width, height)
@@ -723,7 +809,7 @@ class OfflineIssueRepository(context: Context) {
                     isWide = width > height
                 )
             }.toMap()
-            val coverPageIndex = comicInfoFrontCoverIndex(zip, budget)
+            val coverPageIndex = comicInfoFrontCoverIndex(zip, ensureActive)
                 ?.takeIf { it in pages.indices }
                 ?: 0
             // ComicInfo front-cover metadata wins over filename order because fan-made archives often mix naming schemes.
@@ -731,14 +817,29 @@ class OfflineIssueRepository(context: Context) {
         }
     }
 
-    private fun inspectImageEpub(zip: ZipFile, file: File, record: OfflineIssueRecord, budget: EpubInspectionBudget): OfflineChapter {
+    private fun inspectImageEpub(
+        zip: ZipFile,
+        file: File,
+        record: OfflineIssueRecord,
+        budget: EpubInspectionBudget,
+        ensureActive: () -> Unit
+    ): OfflineChapter {
         val entries = offlineEpubImageEntries(zip, budget)
+        var totalImageBytes = 0L
         val dimensions = entries.mapIndexed { index, name ->
-            val admitted = OfflineEpubImageAdmission.admit(budget.read(name, 24 * 1024 * 1024), name, EpubImagePixelBudget())
+            val zipEntry = zip.getEntry(name)
+                ?: throw UnsupportedOfflineFormatException(UnsupportedOfflineEpubMessage, "missing-epub-image:$name")
+            val rawBytes = readEntryBytesBounded(zip, zipEntry, MaxArchiveImageEntryBytes, ensureActive) { count ->
+                totalImageBytes += count
+                if (totalImageBytes > MaxImageArchiveTotalBytes) {
+                    throw UnsupportedOfflineFormatException(UnsupportedOfflineEpubMessage, "image-archive-read-limit")
+                }
+            }
+            val admitted = OfflineEpubImageAdmission.admit(rawBytes, name, EpubImagePixelBudget())
             val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(admitted, 0, admitted.size, options)
             val (width, height) = (options.outWidth to options.outHeight).takeIf { it.first > 0 && it.second > 0 }
-                ?: throw UnsupportedOfflineFormatException(UnsupportedOfflineEpubMessage)
+                ?: throw UnsupportedOfflineFormatException(UnsupportedOfflineEpubMessage, "invalid-epub-image:$name")
             index to FileDimensionDto(
                 width = width,
                 height = height,
@@ -755,12 +856,12 @@ class OfflineIssueRepository(context: Context) {
         )
     }
 
-    private fun comicInfoFrontCoverIndex(zip: ZipFile, budget: EpubInspectionBudget): Int? {
+    private fun comicInfoFrontCoverIndex(zip: ZipFile, ensureActive: () -> Unit): Int? {
         val comicInfo = zip.entries().asSequence().firstOrNull { entry ->
             !entry.isDirectory && entry.name.substringAfterLast('/')
                 .equals("ComicInfo.xml", ignoreCase = true)
         } ?: return null
-        val bytes = budget.read(comicInfo.name, 4 * 1024 * 1024)
+        val bytes = readEntryBytesBounded(zip, comicInfo, 4 * 1024 * 1024, ensureActive)
         return runCatching {
             val parser = Xml.newPullParser()
             bytes.inputStream().use { input ->
@@ -873,8 +974,16 @@ class OfflineIssueRepository(context: Context) {
         json.encodeToString(ListSerializer(OfflineIssueRecord.serializer()), records)
 
     companion object {
+        private val chapterMutexes = ConcurrentHashMap<String, Mutex>()
+        private val prepareSemaphore = Semaphore(2)
+        private fun chapterLock(accountKey: String, chapterId: Int): Mutex =
+            chapterMutexes.computeIfAbsent("$accountKey:$chapterId") { Mutex() }
+
         private val imageExtensions = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "avif")
         private val pdfSignature = byteArrayOf(0x25, 0x50, 0x44, 0x46)
+        private const val MaxCbzEntries = 4096
+        private const val MaxArchiveImageEntryBytes = 24 * 1024 * 1024
+        private const val MaxImageArchiveTotalBytes = 1024L * 1024L * 1024L
         private const val DownloadStorageReserveBytes = 128L * 1024L * 1024L
         private const val CoverMaxWidth = 600
         private const val CoverMaxHeight = 900
@@ -954,6 +1063,105 @@ private fun ZipFile.imageBounds(entry: ZipEntry): Pair<Int, Int>? {
     return if (options.outWidth > 0 && options.outHeight > 0) options.outWidth to options.outHeight else null
 }
 
+internal class BoundedCancelableInputStream(
+    private val delegate: java.io.InputStream,
+    private val maxBytes: Long,
+    private val ensureActive: () -> Unit,
+    private val onBytesRead: (Int) -> Unit = {}
+) : java.io.FilterInputStream(delegate) {
+    private var readBytes = 0L
+    private var firstFailure: Throwable? = null
+
+    fun throwIfFailed() {
+        firstFailure?.let { throw it }
+    }
+
+    override fun read(): Int = captureFailure {
+        checkActive()
+        val value = delegate.read()
+        if (value >= 0) {
+            readBytes++
+            if (readBytes > maxBytes) {
+                throw UnsupportedOfflineFormatException("Archive entry exceeds size limit", "archive-entry-limit")
+            }
+            onBytesRead(1)
+        }
+        value
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int = captureFailure {
+        checkActive()
+        if (len == 0) return@captureFailure 0
+        val remaining = maxBytes - readBytes
+        val toRead = minOf(len.toLong(), remaining + 1).toInt()
+        val count = delegate.read(b, off, toRead)
+        if (count > 0) {
+            readBytes += count
+            if (readBytes > maxBytes) {
+                throw UnsupportedOfflineFormatException("Archive entry exceeds size limit", "archive-entry-limit")
+            }
+            onBytesRead(count)
+        }
+        count
+    }
+
+    override fun skip(n: Long): Long = captureFailure {
+        checkActive()
+        if (n <= 0L) return@captureFailure 0L
+        val remaining = maxBytes - readBytes
+        val toSkip = minOf(n, remaining + 1)
+        val skipped = delegate.skip(toSkip)
+        if (skipped > 0L) {
+            readBytes += skipped
+            if (readBytes > maxBytes) {
+                throw UnsupportedOfflineFormatException("Archive entry exceeds size limit", "archive-entry-limit")
+            }
+            onBytesRead(skipped.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+        }
+        skipped
+    }
+
+    private inline fun <T> captureFailure(block: () -> T): T = try {
+        block()
+    } catch (failure: Throwable) {
+        if (firstFailure == null) firstFailure = failure
+        throw failure
+    }
+
+    private fun checkActive() {
+        ensureActive()
+        if (Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException()
+    }
+}
+
+private fun readEntryBytesBounded(
+    zip: ZipFile,
+    entry: ZipEntry,
+    limit: Int,
+    ensureActive: () -> Unit,
+    onBytesRead: (Int) -> Unit = {}
+): ByteArray {
+    if (entry.isDirectory) {
+        throw UnsupportedOfflineFormatException(UnsupportedOfflineEpubMessage, "archive-entry-directory")
+    }
+    return zip.getInputStream(entry).use { input ->
+        val output = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            ensureActive()
+            if (Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException()
+            val count = input.read(buffer, 0, minOf(buffer.size, limit - output.size() + 1))
+            if (count < 0) break
+            if (output.size().toLong() + count > limit) {
+                throw UnsupportedOfflineFormatException(UnsupportedOfflineEpubMessage, "archive-entry-limit")
+            }
+            onBytesRead(count)
+            output.write(buffer, 0, count)
+        }
+        output.toByteArray()
+    }
+}
+
 private fun decodeArchivePage(
     page: OfflinePage.ArchiveEntry,
     targetWidth: Int,
@@ -963,8 +1171,8 @@ private fun decodeArchivePage(
     if (!archive.isFile) return null
     return ZipFile(archive).use { zip ->
         val entry = zip.getEntry(page.entryName) ?: return@use null
-        val budget = EpubInspectionBudget(zip)
-        val bytes = OfflineEpubImageAdmission.admit(budget.read(entry.name, 24 * 1024 * 1024), entry.name, EpubImagePixelBudget())
+        val raw = readEntryBytesBounded(zip, entry, 24 * 1024 * 1024, {})
+        val bytes = OfflineEpubImageAdmission.admit(raw, entry.name, EpubImagePixelBudget())
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         val (width, height) = bounds.outWidth to bounds.outHeight

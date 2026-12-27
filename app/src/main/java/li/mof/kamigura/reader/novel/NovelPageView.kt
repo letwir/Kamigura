@@ -25,6 +25,7 @@ import org.json.JSONArray
 import java.io.ByteArrayInputStream
 import java.util.UUID
 import java.util.concurrent.CancellationException
+import kotlin.math.abs
 
 internal const val NovelOfflineOrigin = "https://kamigura.invalid"
 internal const val NovelOfflinePathPrefix = "/offline-epub/"
@@ -193,6 +194,7 @@ internal class NovelPageView(context: Context) : WebView(context) {
     private var readingMode = NovelReadingMode.Paged
     private var userScrollPending = false
     private var pendingScrollSettle: Runnable? = null
+    private var lastSettledScrollOffsetPx: Float? = null
     private var colors = novelReaderColors(li.mof.kamigura.PageBackground.Paper, false)
     private val fonts = NovelFontStore(context)
     @Volatile private var allowedFonts = emptySet<String>()
@@ -248,7 +250,15 @@ internal class NovelPageView(context: Context) : WebView(context) {
         } else if (readingMode == NovelReadingMode.Scroll && event.actionMasked == MotionEvent.ACTION_MOVE) {
             userScrollPending = true
         }
-        return super.onTouchEvent(event)
+        val handled = super.onTouchEvent(event)
+        if (!disposed && readingMode == NovelReadingMode.Scroll && userScrollPending) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE,
+                MotionEvent.ACTION_UP,
+                MotionEvent.ACTION_CANCEL -> scheduleUserScrollSettle(generation)
+            }
+        }
+        return handled
     }
 
     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
@@ -261,21 +271,46 @@ internal class NovelPageView(context: Context) : WebView(context) {
 
     private fun clearUserScrollTracking() {
         userScrollPending = false
+        lastSettledScrollOffsetPx = null
         pendingScrollSettle?.let(::removeCallbacks)
         pendingScrollSettle = null
     }
 
-    private fun scheduleUserScrollSettle(token: Int) {
+    private fun scheduleUserScrollSettle(token: Int, delayMs: Long = 150L, followUp: Int = 0) {
         pendingScrollSettle?.let(::removeCallbacks)
-        pendingScrollSettle = Runnable {
+        val runnable = Runnable {
             if (disposed || token != generation || readingMode != NovelReadingMode.Scroll || !userScrollPending) return@Runnable
-            userScrollPending = false
+            pendingScrollSettle = null
             evaluateJavascript("window.novelDocumentId === '$token' && window.novelReader && window.novelReader.ready ? window.novelReader.state() : null") { value ->
-                if (disposed || token != generation || !value.startsWith("{")) return@evaluateJavascript
-                report(value, expectedToken = token, userInitiated = true)
+                if (disposed || token != generation || readingMode != NovelReadingMode.Scroll || !userScrollPending || !value.startsWith("{")) {
+                    if (pendingScrollSettle == null) userScrollPending = false
+                    return@evaluateJavascript
+                }
+                var landed = false
+                report(value, expectedToken = token, userInitiated = true) { position ->
+                    landed = true
+                    val previous = lastSettledScrollOffsetPx
+                    lastSettledScrollOffsetPx = position.scrollOffsetPx
+                    val moved = previous == null || abs(position.scrollOffsetPx - previous) > 0.5f
+                    if (moved && followUp < MaxUserScrollSettleFollowUps && userScrollPending) {
+                        if (pendingScrollSettle == null) {
+                            scheduleUserScrollSettle(token, delayMs = 250L, followUp = followUp + 1)
+                        }
+                    } else if (pendingScrollSettle == null) {
+                        userScrollPending = false
+                    }
+                }
+                if (!landed && pendingScrollSettle == null) {
+                    userScrollPending = false
+                }
             }
         }
-        postDelayed(pendingScrollSettle!!, 150)
+        pendingScrollSettle = runnable
+        postDelayed(runnable, delayMs)
+    }
+
+    private companion object {
+        const val MaxUserScrollSettleFollowUps = 8
     }
 
     private fun cutoutCss(): NovelPageInsets {

@@ -265,6 +265,11 @@
         }
         return regions;
     }
+    function scrollContainer() {
+        return isScrollMode() && vertical
+            ? document.getElementById('novel-viewport')
+            : (document.scrollingElement || document.documentElement);
+    }
     function detectVerticalScrollConvention(el, maxPx) {
         if (maxPx <= 0) { verticalScrollConvention = 'negative'; return; }
         el.scrollLeft = -1;
@@ -281,7 +286,7 @@
         if (!isScrollMode()) {
             return { offsetPx: 0, maxPx: 0, atStart: screen <= 0, atEnd: screen >= count - 1 };
         }
-        const el = document.scrollingElement || document.documentElement;
+        const el = scrollContainer();
         if (vertical) {
             const maxPx = Math.max(0, el.scrollWidth - el.clientWidth);
             let offsetPx = 0;
@@ -299,14 +304,20 @@
         return { offsetPx, maxPx, atStart: offsetPx <= 2, atEnd: maxPx - offsetPx <= 2 };
     }
     function scrollToOffset(offsetPx) {
-        const el = document.scrollingElement || document.documentElement;
+        const el = scrollContainer();
+        const viewport = document.getElementById('novel-viewport');
         if (vertical) {
             const maxPx = Math.max(0, el.scrollWidth - el.clientWidth);
             const clamped = Math.max(0, Math.min(maxPx, offsetPx));
             const left = verticalScrollConvention === 'negative' ? -clamped
                 : verticalScrollConvention === 'reverse' ? clamped
                 : maxPx - clamped;
-            window.scrollTo(left, 0);
+            if (el === viewport) {
+                if (typeof el.scrollTo === 'function') el.scrollTo(left, 0);
+                else el.scrollLeft = left;
+            } else {
+                window.scrollTo(left, 0);
+            }
         } else {
             const maxPx = Math.max(0, el.scrollHeight - el.clientHeight);
             const clamped = Math.max(0, Math.min(maxPx, offsetPx));
@@ -796,8 +807,12 @@
         readerStyle(book, 'direction', 'ltr');
         // The server scopes the book's body classes onto the fragment root.
         vertical = window.novelWritingMode ?? authoredVertical;
-        readerStyle(book, 'writing-mode', vertical ? 'vertical-rl' : 'horizontal-tb');
-        readerStyle(root, 'writing-mode', vertical ? 'vertical-rl' : 'horizontal-tb');
+        const writingMode = vertical ? 'vertical-rl' : 'horizontal-tb';
+        const bodyWrapper = root.children.length === 1 && root.firstElementChild.matches('div')
+            ? root.firstElementChild : null;
+        readerStyle(book, 'writing-mode', writingMode);
+        readerStyle(root, 'writing-mode', writingMode);
+        if (bodyWrapper) readerStyle(bodyWrapper, 'writing-mode', writingMode);
         applySpacing();
         width = window.innerWidth;
         height = window.innerHeight;
@@ -806,11 +821,6 @@
         const left = edge('left'), top = edge('top'), right = edge('right'), bottom = edge('bottom');
         pagePadding = { left, top, right, bottom };
         if (isScrollMode()) {
-            // Document root (html/body = WebView root scrollport) is the sole scroll owner.
-            readerStyle(viewport, 'position', 'static');
-            readerStyle(viewport, 'inset', 'auto');
-            readerStyle(viewport, 'overflow', 'visible');
-            readerStyle(viewport, 'clip-path', 'none');
             readerStyle(book, 'box-sizing', 'border-box');
             readerStyle(book, 'column-width', 'auto');
             readerStyle(book, 'column-count', 'auto');
@@ -819,40 +829,77 @@
             readerStyle(book, 'padding', `${top}px ${right}px ${bottom}px ${left}px`);
             readerStyle(book, 'transform', 'none');
             if (vertical) {
-                for (const el of [document.documentElement, document.body]) {
-                    readerStyle(el, 'writing-mode', 'vertical-rl');
-                    readerStyle(el, 'height', '100vh');
-                    readerStyle(el, 'width', 'max-content');
-                    readerStyle(el, 'min-width', '100vw');
-                    readerStyle(el, 'min-height', '');
-                    readerStyle(el, 'overflow-x', 'auto');
-                    readerStyle(el, 'overflow-y', 'hidden');
-                }
-                readerStyle(viewport, 'height', '100%');
-                readerStyle(book, 'height', '100%');
-                readerStyle(book, 'width', 'max-content');
-                readerStyle(book, 'min-width', '100vw');
-                readerStyle(book, 'min-height', '');
-            } else {
+                // Keep html/body strictly viewport-sized so Android WebView never zooms the layout
+                // viewport; #novel-viewport owns vertical-rl horizontal scrolling.
                 for (const el of [document.documentElement, document.body]) {
                     readerStyle(el, 'writing-mode', 'horizontal-tb');
                     readerStyle(el, 'width', '100%');
-                    readerStyle(el, 'height', 'auto');
+                    readerStyle(el, 'height', '100%');
                     readerStyle(el, 'min-width', '');
-                    readerStyle(el, 'min-height', '100vh');
+                    readerStyle(el, 'min-height', '');
                     readerStyle(el, 'overflow-x', 'hidden');
-                    readerStyle(el, 'overflow-y', 'auto');
+                    readerStyle(el, 'overflow-y', 'hidden');
                 }
+                if (scrollX || scrollY) window.scrollTo(0, 0);
+                readerStyle(viewport, 'position', 'fixed');
+                readerStyle(viewport, 'inset', '0');
+                readerStyle(viewport, 'width', '100%');
+                readerStyle(viewport, 'height', '100%');
+                readerStyle(viewport, 'min-width', '');
+                readerStyle(viewport, 'overflow', '');
+                readerStyle(viewport, 'overflow-x', 'auto');
+                readerStyle(viewport, 'overflow-y', 'hidden');
+                readerStyle(viewport, 'clip-path', 'none');
+                readerStyle(viewport, 'writing-mode', 'vertical-rl');
+                readerStyle(book, 'height', '100%');
+                readerStyle(book, 'width', 'max-content');
+                readerStyle(book, 'min-width', '100%');
+                readerStyle(book, 'min-height', '');
+                for (const el of bodyWrapper ? [root, bodyWrapper] : [root]) {
+                    readerStyle(el, 'width', 'auto');
+                    readerStyle(el, 'max-width', 'none');
+                }
+            } else {
+                // Document root (html/body = WebView root scrollport) is the sole scroll owner.
+                readerStyle(document.documentElement, 'writing-mode', 'horizontal-tb');
+                readerStyle(document.documentElement, 'width', '100%');
+                readerStyle(document.documentElement, 'height', 'auto');
+                readerStyle(document.documentElement, 'min-width', '');
+                readerStyle(document.documentElement, 'min-height', '100vh');
+                readerStyle(document.documentElement, 'overflow-x', 'hidden');
+                readerStyle(document.documentElement, 'overflow-y', 'auto');
+                readerStyle(document.body, 'writing-mode', 'horizontal-tb');
+                readerStyle(document.body, 'width', '100%');
+                readerStyle(document.body, 'height', 'auto');
+                readerStyle(document.body, 'min-width', '');
+                readerStyle(document.body, 'min-height', '100vh');
+                readerStyle(document.body, 'overflow-x', 'visible');
+                readerStyle(document.body, 'overflow-y', 'visible');
+                readerStyle(viewport, 'position', 'static');
+                readerStyle(viewport, 'inset', 'auto');
+                readerStyle(viewport, 'overflow-x', '');
+                readerStyle(viewport, 'overflow-y', '');
+                readerStyle(viewport, 'overflow', 'visible');
+                readerStyle(viewport, 'clip-path', 'none');
+                readerStyle(viewport, 'writing-mode', '');
                 readerStyle(viewport, 'height', '');
+                readerStyle(viewport, 'width', '');
+                readerStyle(viewport, 'min-width', '');
+                viewport.scrollLeft = 0;
+                viewport.scrollTop = 0;
                 readerStyle(book, 'width', '100%');
                 readerStyle(book, 'height', 'auto');
                 readerStyle(book, 'min-width', '');
                 readerStyle(book, 'min-height', '');
+                for (const el of bodyWrapper ? [root, bodyWrapper] : [root]) {
+                    readerStyle(el, 'width', '');
+                    readerStyle(el, 'max-width', '');
+                }
             }
             fitImages();
             textIndex = null;
             textIndexWaiting = false;
-            const el = document.scrollingElement || document.documentElement;
+            const el = scrollContainer();
             if (vertical) detectVerticalScrollConvention(el, Math.max(0, el.scrollWidth - el.clientWidth));
             scrollToOffset(0);
             const metricsAtStart = scrollMetrics();
@@ -874,7 +921,7 @@
             return state();
         }
         for (const el of [document.documentElement, document.body]) {
-            readerStyle(el, 'writing-mode', '');
+            readerStyle(el, 'writing-mode', 'horizontal-tb');
             readerStyle(el, 'width', '100%');
             readerStyle(el, 'height', '100vh');
             readerStyle(el, 'min-width', '');
@@ -882,12 +929,23 @@
             readerStyle(el, 'overflow-x', '');
             readerStyle(el, 'overflow-y', '');
         }
+        for (const el of bodyWrapper ? [root, bodyWrapper] : [root]) {
+            readerStyle(el, 'width', '');
+            readerStyle(el, 'max-width', '');
+        }
         if (scrollX || scrollY) window.scrollTo(0, 0);
         readerStyle(viewport, 'position', 'fixed');
         readerStyle(viewport, 'inset', '0');
+        readerStyle(viewport, 'overflow-x', '');
+        readerStyle(viewport, 'overflow-y', '');
         readerStyle(viewport, 'overflow', 'hidden');
+        readerStyle(viewport, 'writing-mode', '');
         readerStyle(viewport, 'height', '');
+        readerStyle(viewport, 'width', '');
+        readerStyle(viewport, 'min-width', '');
         readerStyle(viewport, 'clip-path', `inset(${top}px ${right}px ${bottom}px ${left}px)`);
+        viewport.scrollLeft = 0;
+        viewport.scrollTop = 0;
         readerStyle(book, 'min-width', '');
         readerStyle(book, 'min-height', '');
         readerStyle(book, 'box-sizing', 'border-box');

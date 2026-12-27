@@ -61,6 +61,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -258,21 +259,32 @@ fun ChapterPickScreen(
     var batchDownloadBusy by remember { mutableStateOf(false) }
     val downloadMenuSpec = seriesDownloadMenuSpec(chapterCards, seriesDownloadRecords, batchDownloadBusy)
     val activeSeriesDownloadIds = seriesQueue.filter { it.status.isTransferActive }.map { it.chapterId }
+    val latestSelectedDownloadStatus by rememberUpdatedState(downloadRecord?.status)
+    val latestActiveSeriesDownloadIds by rememberUpdatedState(activeSeriesDownloadIds)
 
-    LaunchedEffect(session.baseUrl, session.username, session.apiKey, selectedChapterId, downloadRecord?.status) {
+    LaunchedEffect(
+        session.baseUrl,
+        session.username,
+        session.apiKey,
+        selectedChapterId,
+        downloadRecord?.status?.isTransferActive == true
+    ) {
         val chapterId = selectedChapterId ?: return@LaunchedEffect
-        while (downloadRecord?.status in setOf(
-                OfflineDownloadStatus.Queued,
-                OfflineDownloadStatus.Downloading
-            )) {
+        while (latestSelectedDownloadStatus?.isTransferActive == true) {
             offlineRepository.reconcile(session, chapterId)
             delay(750)
         }
     }
 
-    LaunchedEffect(session.baseUrl, session.username, session.apiKey, seriesId, activeSeriesDownloadIds) {
-        while (activeSeriesDownloadIds.isNotEmpty()) {
-            for (id in activeSeriesDownloadIds) {
+    LaunchedEffect(
+        session.baseUrl,
+        session.username,
+        session.apiKey,
+        seriesId,
+        activeSeriesDownloadIds.isNotEmpty()
+    ) {
+        while (latestActiveSeriesDownloadIds.isNotEmpty()) {
+            for (id in latestActiveSeriesDownloadIds) {
                 try {
                     offlineRepository.reconcile(session, id)
                 } catch (c: CancellationException) {

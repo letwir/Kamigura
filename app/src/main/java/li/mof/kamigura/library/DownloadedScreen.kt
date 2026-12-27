@@ -24,6 +24,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
@@ -174,10 +175,11 @@ internal fun DownloadedScreen(
     }
     val queueRecords by queueFlow.collectAsState(initial = emptyList())
     val activeIds = queueRecords.filter { it.status.isTransferActive }.map { it.chapterId }
+    val latestActiveIds by rememberUpdatedState(activeIds)
 
-    LaunchedEffect(session.baseUrl, session.username, session.apiKey, activeIds) {
-        while (activeIds.isNotEmpty()) {
-            for (id in activeIds) {
+    LaunchedEffect(session.baseUrl, session.username, session.apiKey, activeIds.isNotEmpty()) {
+        while (latestActiveIds.isNotEmpty()) {
+            for (id in latestActiveIds) {
                 try {
                     offlineRepository.reconcile(session, id)
                 } catch (c: CancellationException) {

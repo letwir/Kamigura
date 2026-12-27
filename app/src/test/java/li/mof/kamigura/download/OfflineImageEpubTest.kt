@@ -2,11 +2,16 @@ package li.mof.kamigura.download
 
 import java.nio.file.Files
 import java.nio.charset.Charset
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.util.concurrent.CancellationException
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import org.junit.Assert.assertEquals
+import org.junit.Assert.fail
 import org.junit.Test
+import org.xml.sax.SAXException
 
 class OfflineImageEpubTest {
     @Test
@@ -248,6 +253,121 @@ class OfflineImageEpubTest {
         )) {
             withEpub(listOf("page.xhtml" to "<img src='image.jpg'/>"), listOf("image.jpg"), transformOpf = transform) {
                 expectUnsupported { offlineEpubImageEntries(it) }
+            }
+        }
+    }
+
+    @Test
+    fun allowlistedXhtmlDoctypesAndCaseInsensitiveHtmlDoctypeWorkWithoutNetwork() {
+        for (prefix in listOf(
+            "<!DOCTYPE HTML>",
+            "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.1//EN' 'http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd'>",
+            "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Strict//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd'>",
+            "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'>",
+            "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Frameset//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-frameset.dtd'>"
+        )) {
+            withEpub(listOf("page.xhtml" to "<img src='image.jpg'/>"), listOf("image.jpg"), prefix = prefix) {
+                assertEquals(listOf("OPS/image.jpg"), offlineEpubImageEntries(it))
+            }
+        }
+        // Internal subset on an otherwise allowlisted external DTD remains strictly rejected.
+        withEpub(
+            listOf("page.xhtml" to "<img src='image.jpg'/>"),
+            listOf("image.jpg"),
+            prefix = "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.1//EN' 'http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd' [<!ENTITY unused 'x'>]>"
+        ) {
+            expectUnsupported { offlineEpubImageEntries(it) }
+        }
+    }
+
+    @Test
+    fun boundedCancelableStreamCapturesFirstFailureAndAllowsExactLimit() {
+        withEpub(emptyList(), emptyList()) { zip ->
+            val exact = BoundedCancelableInputStream(ByteArrayInputStream(byteArrayOf(1, 2, 3)), 3, {})
+            val bytes = ByteArray(3)
+            assertEquals(3, exact.read(bytes, 0, bytes.size))
+            assertEquals(-1, exact.read())
+            exact.throwIfFailed()
+
+            val ioFailure = IOException("read failed")
+            val failingInput = object : ByteArrayInputStream(byteArrayOf(1, 2, 3)) {
+                override fun read(): Int = throw ioFailure
+            }
+            val ioStream = BoundedCancelableInputStream(failingInput, 3, {})
+            try {
+                ioStream.read()
+                fail("Expected IOException")
+            } catch (failure: IOException) {
+                assertEquals(ioFailure, failure)
+            }
+            runCatching { ioStream.read() } // Simulate a decoder that swallows a stream exception.
+            try {
+                ioStream.throwIfFailed()
+                fail("Expected captured IOException")
+            } catch (failure: IOException) {
+                assertEquals(ioFailure, failure)
+            }
+
+            val callbackFailure = IllegalStateException("callback failed")
+            val callbackStream = BoundedCancelableInputStream(
+                ByteArrayInputStream(byteArrayOf(1)), 1, {}, { throw callbackFailure }
+            )
+            try {
+                callbackStream.read()
+                fail("Expected callback failure")
+            } catch (failure: IllegalStateException) {
+                assertEquals(callbackFailure, failure)
+            }
+            runCatching { callbackStream.read() } // Decoder regression: callback failure is swallowed.
+            try {
+                callbackStream.throwIfFailed()
+                fail("Expected captured callback failure")
+            } catch (failure: IllegalStateException) {
+                assertEquals(callbackFailure, failure)
+            }
+
+            val cancelled = CancellationException("cancelled")
+            val cancelStream = BoundedCancelableInputStream(ByteArrayInputStream(byteArrayOf(1)), 1, { throw cancelled })
+            try {
+                cancelStream.read()
+                fail("Expected cancellation")
+            } catch (failure: CancellationException) {
+                assertEquals(cancelled, failure)
+            }
+        }
+    }
+
+    @Test
+    fun boundedCancelableStreamCapturesLimitFailureFromSingleBulkAndSkip() {
+        withEpub(emptyList(), emptyList()) {
+            val single = BoundedCancelableInputStream(ByteArrayInputStream(byteArrayOf(1, 2)), 1, {})
+            single.read()
+            try { single.read(); fail("Expected single-byte limit failure") } catch (_: UnsupportedOfflineFormatException) {}
+            try { single.throwIfFailed(); fail("Expected captured single-byte failure") } catch (_: UnsupportedOfflineFormatException) {}
+
+            val bulk = BoundedCancelableInputStream(ByteArrayInputStream(byteArrayOf(1, 2)), 1, {})
+            try { bulk.read(ByteArray(2), 0, 2); fail("Expected bulk limit failure") } catch (_: UnsupportedOfflineFormatException) {}
+            try { bulk.throwIfFailed(); fail("Expected captured bulk failure") } catch (_: UnsupportedOfflineFormatException) {}
+
+            val skip = BoundedCancelableInputStream(ByteArrayInputStream(byteArrayOf(1, 2)), 1, {})
+            try { skip.skip(2); fail("Expected skip limit failure") } catch (_: UnsupportedOfflineFormatException) {}
+            try { skip.throwIfFailed(); fail("Expected captured skip failure") } catch (_: UnsupportedOfflineFormatException) {}
+        }
+    }
+
+    @Test
+    fun saxExceptionWrappingCancellationExceptionIsRethrown() {
+        withEpub(listOf("page.xhtml" to "<img src='image.jpg'/>"), listOf("image.jpg")) { zip ->
+            val budget = EpubInspectionBudget(zip) {
+                if (Thread.currentThread().stackTrace.any { it.methodName == "startElement" }) {
+                    throw SAXException(CancellationException("cancelled"))
+                }
+            }
+            try {
+                readEpubXml(zip, "OPS/page.xhtml", allowHtmlDoctype = true, budget = budget)
+                fail("Expected CancellationException")
+            } catch (_: CancellationException) {
+                // Expected: CancellationException unwrapped from SAXException must propagate.
             }
         }
     }
