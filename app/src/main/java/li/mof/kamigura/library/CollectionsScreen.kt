@@ -25,6 +25,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,7 +43,9 @@ import kotlinx.coroutines.launch
 import li.mof.kamigura.CollectionDto
 import li.mof.kamigura.KamiguraLog
 import li.mof.kamigura.KavitaClient
+import li.mof.kamigura.KavitaSession
 import li.mof.kamigura.KavitaSessionStore
+import li.mof.kamigura.download.OfflineIssueRepository
 import li.mof.kamigura.ui.DarkLoadingState
 import li.mof.kamigura.ui.DarkMessageState
 import li.mof.kamigura.ui.KamiguraPullToRefreshIndicator
@@ -54,10 +57,16 @@ import li.mof.kamigura.ui.theme.KamiguraSurface
 internal fun CollectionsScreen(
     sessionStore: KavitaSessionStore,
     onBack: () -> Unit,
-    onOpenCollection: (CollectionDto) -> Unit
+    onOpenCollection: (CollectionDto) -> Unit,
+    onOpenDownloaded: () -> Unit = {}
 ) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
+    val offlineRepository = remember(ctx) { OfflineIssueRepository(ctx) }
+    var session by remember { mutableStateOf(KavitaSession()) }
+    val downloaded by remember(offlineRepository, session) {
+        offlineRepository.observeDownloaded(session)
+    }.collectAsState(initial = emptyList())
     var collections by remember { mutableStateOf<List<CollectionDto>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -69,6 +78,7 @@ internal fun CollectionsScreen(
         if (initialLoad) loading = true else refreshing = true
         if (initialLoad) error = null
         try {
+            session = sessionStore.load()
             val (api, _) = KavitaClient(ctx, sessionStore).buildApi()
             collections = api.collections().sortedBy { it.title }
             error = null
@@ -89,12 +99,23 @@ internal fun CollectionsScreen(
     BrowsePageScaffold(title = "Collections", onBack = onBack) {
         when {
             loading -> DarkLoadingState()
-            error != null -> DarkMessageState(
-                title = "Could not load collections",
-                body = error ?: "Unknown error",
-                actionLabel = "Retry",
-                onAction = { retryKey++ }
-            )
+            error != null -> if (downloaded.isNotEmpty()) {
+                DarkMessageState(
+                    title = "Could not load collections",
+                    body = error ?: "Unknown error",
+                    actionLabel = "Open Downloaded (${downloaded.size})",
+                    onAction = onOpenDownloaded,
+                    secondaryActionLabel = "Retry",
+                    onSecondaryAction = { retryKey++ }
+                )
+            } else {
+                DarkMessageState(
+                    title = "Could not load collections",
+                    body = error ?: "Unknown error",
+                    actionLabel = "Retry",
+                    onAction = { retryKey++ }
+                )
+            }
             else -> PullToRefreshBox(
                 isRefreshing = refreshing,
                 onRefresh = { scope.launch { loadCollections(initialLoad = false) } },

@@ -11,6 +11,7 @@ import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -57,7 +58,9 @@ internal fun DarkMessageState(
     title: String,
     body: String,
     actionLabel: String? = null,
-    onAction: (() -> Unit)? = null
+    onAction: (() -> Unit)? = null,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null
 ) {
     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -68,6 +71,12 @@ internal fun DarkMessageState(
                 Spacer(Modifier.height(16.dp))
                 Button(onClick = onAction) {
                     Text(actionLabel)
+                }
+            }
+            if (secondaryActionLabel != null && onSecondaryAction != null) {
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(onClick = onSecondaryAction) {
+                    Text(secondaryActionLabel)
                 }
             }
         }

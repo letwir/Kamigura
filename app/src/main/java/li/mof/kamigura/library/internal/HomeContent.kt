@@ -307,12 +307,23 @@ internal fun HomeContent(
             return@Column
         }
         if (destination != HomeDestination.Browse && error != null) {
-            DarkMessageState(
-                title = "Could not load home",
-                body = error,
-                actionLabel = "Retry",
-                onAction = onRefresh
-            )
+            if (downloaded.isNotEmpty()) {
+                DarkMessageState(
+                    title = "Could not load home",
+                    body = error,
+                    actionLabel = "Open Downloaded (${downloaded.size})",
+                    onAction = onOpenDownloaded,
+                    secondaryActionLabel = "Retry",
+                    onSecondaryAction = onRefresh
+                )
+            } else {
+                DarkMessageState(
+                    title = "Could not load home",
+                    body = error,
+                    actionLabel = "Retry",
+                    onAction = onRefresh
+                )
+            }
             return@Column
         }
 

@@ -188,6 +188,7 @@ fun AppRoot(
                         nav.navigate("libraries") {
                             popUpTo("login") { inclusive = true }
                         }
+                        nav.navigate("downloaded")
                     },
                     onOpenServerSettings = { nav.navigate("settings/server") }
                 )
@@ -250,7 +251,8 @@ fun AppRoot(
                             "search-series/${SearchSeriesTarget.Collection.routeValue}/" +
                                 "${collection.id}/${Uri.encode(collection.title)}"
                         )
-                    }
+                    },
+                    onOpenDownloaded = { nav.navigate("downloaded") }
                 )
             }
 
