@@ -101,7 +101,10 @@ internal fun SeriesDetailSummary(
     onOpenFilteredSeries: (SearchSeriesTarget, Int, String) -> Unit,
     onPick: (chapterId: Int, volumeId: Int) -> Unit,
     onMessage: (String) -> Unit,
-    onProgressChanged: () -> Unit
+    onProgressChanged: () -> Unit,
+    onDownloadAll: (() -> Unit)? = null,
+    downloadAllLabel: String = "Download all",
+    downloadAllEnabled: Boolean = true
 ) {
     val summary = metadata?.summary?.takeIf { it.isNotBlank() }
     val creditChips = metadata.creditChips()
@@ -129,6 +132,9 @@ internal fun SeriesDetailSummary(
                 onRead = { onPick(item.chapter.id, item.volume.id) },
                 onMessage = onMessage,
                 onProgressChanged = onProgressChanged,
+                onDownloadAll = onDownloadAll,
+                downloadAllLabel = downloadAllLabel,
+                downloadAllEnabled = downloadAllEnabled,
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -383,6 +389,9 @@ private fun SeriesReadSplitButton(
     onRead: () -> Unit,
     onMessage: (String) -> Unit,
     onProgressChanged: () -> Unit,
+    onDownloadAll: (() -> Unit)? = null,
+    downloadAllLabel: String = "Download all",
+    downloadAllEnabled: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
@@ -420,7 +429,10 @@ private fun SeriesReadSplitButton(
         containerColor = containerColor,
         contentColor = Color.White
     )
-    val mainMenuItems = buildList {
+    val mainMenuItems: List<ReadMenuEntry> = buildList {
+        if (onDownloadAll != null) {
+            add(ReadMenuEntry.DownloadAll(downloadAllLabel, downloadAllEnabled))
+        }
         add(SeriesMenuAction.WantToRead)
         add(SeriesMenuAction.AddToReadingList)
         // Same rule as the issue sheet: offer only the marks that would change something.
@@ -502,6 +514,10 @@ private fun SeriesReadSplitButton(
                                     text = { Text(entry.label) },
                                     onClick = {
                                         when (entry) {
+                                            is ReadMenuEntry.DownloadAll -> {
+                                                menuExpanded = false
+                                                onDownloadAll?.invoke()
+                                            }
                                             ReadMenuEntry.Back -> showingReadingLists = false
                                             ReadMenuEntry.NewReadingList -> {
                                                 menuExpanded = false
@@ -572,7 +588,7 @@ private fun SeriesReadSplitButton(
                                         }
                                     },
                                     shape = itemShape,
-                                    enabled = !actionRunning
+                                    enabled = !actionRunning && (entry !is ReadMenuEntry.DownloadAll || entry.enabled)
                                 )
                             }
                         }
@@ -633,6 +649,8 @@ private fun SeriesReadSplitButton(
 
 private sealed interface ReadMenuEntry {
     val label: String
+
+    data class DownloadAll(override val label: String, val enabled: Boolean) : ReadMenuEntry
 
     data object Back : ReadMenuEntry {
         override val label = "Back"

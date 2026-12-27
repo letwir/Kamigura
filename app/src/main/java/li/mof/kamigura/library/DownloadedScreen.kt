@@ -35,6 +35,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import li.mof.kamigura.ChapterDto
 import li.mof.kamigura.KamiguraLog
@@ -47,6 +48,7 @@ import li.mof.kamigura.MarkVolumesReadDto
 import li.mof.kamigura.VolumeDto
 import li.mof.kamigura.download.OfflineIssueRecord
 import li.mof.kamigura.download.OfflineIssueRepository
+import li.mof.kamigura.download.isTransferActive
 import li.mof.kamigura.download.localCoverFile
 import li.mof.kamigura.series.IssueDetailSideSheet
 import li.mof.kamigura.series.chapterCoverUrl
@@ -167,6 +169,26 @@ internal fun DownloadedScreen(
     }
     val downloaded by downloadedFlow.collectAsState(initial = emptyList())
     val visibleDownloads = downloaded.filterNot { it.chapterId in pendingDeleteIds }
+    val queueFlow = remember(session.baseUrl, session.username, session.apiKey) {
+        offlineRepository.observeDownloadQueue(session)
+    }
+    val queueRecords by queueFlow.collectAsState(initial = emptyList())
+    val activeIds = queueRecords.filter { it.status.isTransferActive }.map { it.chapterId }
+
+    LaunchedEffect(session.baseUrl, session.username, session.apiKey, activeIds) {
+        while (activeIds.isNotEmpty()) {
+            for (id in activeIds) {
+                try {
+                    offlineRepository.reconcile(session, id)
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    KamiguraLog.w("Could not reconcile download for chapter $id on Downloaded.", t)
+                }
+            }
+            delay(1_000)
+        }
+    }
 
     LaunchedEffect(Unit) {
         val loadedSession = sessionStore.load()

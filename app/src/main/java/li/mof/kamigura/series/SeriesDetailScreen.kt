@@ -98,8 +98,10 @@ import li.mof.kamigura.SeriesMetadataDto
 import li.mof.kamigura.UpdateReadingListBySeriesDto
 import li.mof.kamigura.UpdateWantToReadDto
 import li.mof.kamigura.VolumeDto
+import li.mof.kamigura.download.InsufficientOfflineStorageException
 import li.mof.kamigura.download.OfflineDownloadStatus
 import li.mof.kamigura.download.OfflineIssueRepository
+import li.mof.kamigura.download.isTransferActive
 import li.mof.kamigura.ui.DarkLoadingState
 import li.mof.kamigura.ui.DarkMessageState
 import li.mof.kamigura.ui.KamiguraPullToRefreshIndicator
@@ -117,16 +119,20 @@ import li.mof.kamigura.series.internal.ChapterCardItem
 import li.mof.kamigura.series.internal.ChapterGridCard
 import li.mof.kamigura.series.internal.ChapterSectionHeader
 import li.mof.kamigura.series.internal.ChapterIssueGrid
+import li.mof.kamigura.series.internal.SeriesBatchDownloadResult
 import li.mof.kamigura.series.internal.SeriesDetailSummary
 import li.mof.kamigura.series.internal.coverActionColor
 import li.mof.kamigura.series.internal.detailMetaLines
 import li.mof.kamigura.series.internal.displayName
 import li.mof.kamigura.series.internal.displayTitle
+import li.mof.kamigura.series.internal.planSeriesBatchDownload
 import li.mof.kamigura.series.internal.readerIssueLabel
 import li.mof.kamigura.series.internal.primaryReadActionText
 import li.mof.kamigura.series.internal.readableAccentOn
 import li.mof.kamigura.series.internal.readingProgress
 import li.mof.kamigura.series.internal.releaseDateText
+import li.mof.kamigura.series.internal.seriesDownloadMenuSpec
+import li.mof.kamigura.series.internal.toUserMessage
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.coroutines.CancellationException
@@ -234,12 +240,26 @@ fun ChapterPickScreen(
     val displaySeries = series ?: SeriesDto(id = seriesId, name = seriesName, libraryId = libraryId)
     val loadedApi = api
     val selectedChapterId = selectedIssue?.chapter?.id
-    val downloadFlow = remember(session.baseUrl, selectedChapterId) {
+    val downloadFlow = remember(session.baseUrl, session.username, session.apiKey, selectedChapterId) {
         selectedChapterId?.let { offlineRepository.observe(session, it) } ?: flowOf(null)
     }
     val downloadRecord by downloadFlow.collectAsState(initial = null)
+    val seriesDownloadedFlow = remember(session.baseUrl, session.username, session.apiKey, seriesId) {
+        offlineRepository.observeDownloaded(session)
+    }
+    val seriesQueueFlow = remember(session.baseUrl, session.username, session.apiKey, seriesId) {
+        offlineRepository.observeDownloadQueue(session)
+    }
+    val allDownloaded by seriesDownloadedFlow.collectAsState(initial = emptyList())
+    val allQueue by seriesQueueFlow.collectAsState(initial = emptyList())
+    val seriesDownloaded = allDownloaded.filter { it.seriesId == seriesId }
+    val seriesQueue = allQueue.filter { it.seriesId == seriesId }
+    val seriesDownloadRecords = seriesDownloaded + seriesQueue
+    var batchDownloadBusy by remember { mutableStateOf(false) }
+    val downloadMenuSpec = seriesDownloadMenuSpec(chapterCards, seriesDownloadRecords, batchDownloadBusy)
+    val activeSeriesDownloadIds = seriesQueue.filter { it.status.isTransferActive }.map { it.chapterId }
 
-    LaunchedEffect(session.baseUrl, selectedChapterId, downloadRecord?.status) {
+    LaunchedEffect(session.baseUrl, session.username, session.apiKey, selectedChapterId, downloadRecord?.status) {
         val chapterId = selectedChapterId ?: return@LaunchedEffect
         while (downloadRecord?.status in setOf(
                 OfflineDownloadStatus.Queued,
@@ -247,6 +267,78 @@ fun ChapterPickScreen(
             )) {
             offlineRepository.reconcile(session, chapterId)
             delay(750)
+        }
+    }
+
+    LaunchedEffect(session.baseUrl, session.username, session.apiKey, seriesId, activeSeriesDownloadIds) {
+        while (activeSeriesDownloadIds.isNotEmpty()) {
+            for (id in activeSeriesDownloadIds) {
+                try {
+                    offlineRepository.reconcile(session, id)
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    KamiguraLog.w("Could not reconcile series download for chapter $id.", t)
+                }
+            }
+            delay(1_000)
+        }
+    }
+
+    fun downloadAllIssues() {
+        if (batchDownloadBusy) return
+        if (session.baseUrl.isBlank()) {
+            showMessage("Server session is not ready")
+            return
+        }
+        val plan = planSeriesBatchDownload(chapterCards, seriesDownloadRecords)
+        if (plan.targets.isEmpty()) {
+            showMessage("All issues are already downloaded or queued")
+            return
+        }
+        batchDownloadBusy = true
+        scope.launch {
+            var queued = 0
+            var failed = 0
+            var storageError: String? = null
+            try {
+                for (item in plan.targets) {
+                    try {
+                        offlineRepository.enqueue(
+                            session = session,
+                            libraryId = libraryId,
+                            seriesId = seriesId,
+                            volumeId = item.volume.id,
+                            chapterId = item.chapter.id,
+                            seriesName = displaySeries.name,
+                            issueName = item.volume.displayName() ?: item.chapter.displayTitle() ?: "Issue",
+                            expectedBytes = null,
+                            expectedPageCount = item.chapter.pages,
+                            menuIssueLabel = item.volume.readerIssueLabel(item.chapter)
+                        )
+                        queued++
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (e: InsufficientOfflineStorageException) {
+                        KamiguraLog.w("Stopped batch download for series $seriesId due to storage.", e)
+                        storageError = e.message ?: "Not enough storage"
+                        break
+                    } catch (t: Throwable) {
+                        KamiguraLog.w("Could not queue chapter ${item.chapter.id} during batch download.", t)
+                        failed++
+                    }
+                }
+            } finally {
+                batchDownloadBusy = false
+            }
+            showMessage(
+                SeriesBatchDownloadResult(
+                    queuedCount = queued,
+                    skippedCount = plan.skippedReadyCount + plan.skippedActiveCount,
+                    failedCount = failed,
+                    storageError = storageError
+                ).toUserMessage()
+            )
         }
     }
 
@@ -413,7 +505,10 @@ fun ChapterPickScreen(
                     onPick = { chapterId, volumeId -> onPick(chapterId, volumeId, false) },
                     onIssueClick = ::openIssue,
                     onMessage = ::showMessage,
-                    onProgressChanged = { scope.launch { loadSeriesDetails(initialLoad = false) } }
+                    onProgressChanged = { scope.launch { loadSeriesDetails(initialLoad = false) } },
+                    onDownloadAll = ::downloadAllIssues,
+                    downloadAllLabel = downloadMenuSpec.label,
+                    downloadAllEnabled = downloadMenuSpec.enabled
                 )
             }
         }
@@ -526,7 +621,10 @@ private fun SeriesDetailContent(
     onPick: (chapterId: Int, volumeId: Int) -> Unit,
     onIssueClick: (ChapterCardItem) -> Unit,
     onMessage: (String) -> Unit,
-    onProgressChanged: () -> Unit
+    onProgressChanged: () -> Unit,
+    onDownloadAll: () -> Unit,
+    downloadAllLabel: String,
+    downloadAllEnabled: Boolean
 ) {
     val specialCards = chapterCards.filter { it.chapter.isSpecial }
     val issueCards = chapterCards.filterNot { it.chapter.isSpecial }
@@ -559,7 +657,10 @@ private fun SeriesDetailContent(
                             onOpenFilteredSeries = onOpenFilteredSeries,
                             onPick = onPick,
                             onMessage = onMessage,
-                            onProgressChanged = onProgressChanged
+                            onProgressChanged = onProgressChanged,
+                            onDownloadAll = onDownloadAll,
+                            downloadAllLabel = downloadAllLabel,
+                            downloadAllEnabled = downloadAllEnabled
                         )
                     }
                 }
@@ -592,7 +693,10 @@ private fun SeriesDetailContent(
                         onOpenFilteredSeries = onOpenFilteredSeries,
                         onPick = onPick,
                         onMessage = onMessage,
-                        onProgressChanged = onProgressChanged
+                        onProgressChanged = onProgressChanged,
+                        onDownloadAll = onDownloadAll,
+                        downloadAllLabel = downloadAllLabel,
+                        downloadAllEnabled = downloadAllEnabled
                     )
                 }
                 item(span = { GridItemSpan(maxLineSpan) }) {
