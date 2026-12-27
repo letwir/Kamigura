@@ -152,9 +152,57 @@ class OfflineNovelEpubTest {
     }
     @Test fun rejectsTraversalAndAllExternalReferenceForms() {
         for (reference in listOf("../x", "%2e%2e/x", "/x", "a\\b", "x\u0000", "https://host/x", "//host/x", "x?q", "x#p")) {
-            unsupported { resolveEpubEntry("OPS/book.opf", reference) }
+            unsupported { resolveEpubEntry("book.opf", reference) }
         }
+        // A single ".." from a nested directory legitimately resolves to the archive root;
+        // only popping below the root fails closed.
+        assertEquals("x", resolveEpubEntry("OPS/book.opf", "../x"))
+        assertEquals("stylesheet.css", resolveEpubEntry("text/part0000.html", "../stylesheet.css"))
+        unsupported { resolveEpubEntry("OPS/book.opf", "../../x") }
         assertEquals("OPS/a b.xhtml", resolveEpubEntry("OPS/book.opf", "a%20b.xhtml"))
+    }
+    @Test fun rootLevelStylesheetsResolveFromNestedSpineDirectories() {
+        val file = archive(linkedMapOf(
+            "mimetype" to "application/epub+zip",
+            "META-INF/container.xml" to "<container><rootfiles><rootfile media-type='application/oebps-package+xml' full-path='content.opf'/></rootfiles></container>",
+            "content.opf" to "<package><manifest><item id='p0' href='text/part0000.html' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='p0'/></spine></package>",
+            "text/part0000.html" to "<html xmlns='http://www.w3.org/1999/xhtml'><head><link rel='stylesheet' href='../stylesheet.css'/></head><body><p>Text</p></body></html>",
+            "stylesheet.css" to "p { margin: 0 }"
+        ))
+        val book = inspect(file)
+        assertEquals(listOf("text/part0000.html"), book.spinePaths)
+        assertTrue(OfflineNovelResourceProvider(book).section(0).css.contains("margin"))
+    }
+    @Test fun sharedResourcesAreInspectedOnceAcrossSections() {
+        // A 15 MiB stylesheet font is re-read per section unless admitted resources are
+        // shared. CSS url() resolution swallows the budget exception, but the uncached
+        // font resolved from <img> propagates it once the cumulative budget is spent and
+        // fails the whole book even though every resource is valid.
+        val font = ByteArray(15 * 1024 * 1024) { (it * 31 % 251).toByte() }
+        val file = temporary.newFile().also { target ->
+            ZipOutputStream(target.outputStream()).use { out ->
+                fun entry(name: String, bytes: ByteArray) {
+                    out.putNextEntry(ZipEntry(name)); out.write(bytes); out.closeEntry()
+                }
+                fun text(name: String, value: String) = entry(name, value.toByteArray())
+                text("mimetype", "application/epub+zip")
+                text("META-INF/container.xml",
+                    "<container><rootfiles><rootfile media-type='application/oebps-package+xml' full-path='OPS/book.opf'/></rootfiles></container>")
+                text("OPS/book.opf", "<package><manifest>" +
+                    (0..4).joinToString("") { "<item id='p$it' href='part$it.xhtml' media-type='application/xhtml+xml'/>" } +
+                    "</manifest><spine>" + (0..4).joinToString("") { "<itemref idref='p$it'/>" } + "</spine></package>")
+                text("OPS/style.css", "@font-face { font-family: \"Probe\"; src: url(\"fonts/probe.ttf\") format(\"truetype\"); }")
+                entry("OPS/fonts/probe.ttf", font)
+                entry("OPS/fonts/other.ttf", font)
+                (0..4).forEach {
+                    text("OPS/part$it.xhtml",
+                        "<html xmlns='http://www.w3.org/1999/xhtml'><head><link rel='stylesheet' href='style.css'/></head>" +
+                            "<body><p>Text</p><img src='fonts/other.ttf'/></body></html>")
+                }
+            }
+        }
+        val book = inspect(file)
+        assertEquals((0..4).map { "OPS/part$it.xhtml" }, book.spinePaths)
     }
     @Test fun deniesDtdEntitiesXmlBaseAndExcessiveXmlDepth() {
         for (xml in listOf("<!DOCTYPE html SYSTEM 'file:///etc/passwd'><html/>",

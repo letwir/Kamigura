@@ -72,9 +72,12 @@ internal object OfflineNovelEpub {
         }
         book = book.copy(tocEntries = toc)
         // Inspect every section now; fallback cannot restart the byte or XML budget.
+        // Sections share one admitted-resource set: a stylesheet font linked by every
+        // section is validated once instead of re-read against the cumulative budget.
         val provider = OfflineNovelResourceProvider(book)
-        paths.indices.forEach { provider.section(zip, it, budget) }
-        coverPath?.let { provider.resource(zip, it, budget, EpubImagePixelBudget()) }
+        val admitted = HashSet<String>()
+        paths.indices.forEach { provider.section(zip, it, budget, admitted = admitted) }
+        coverPath?.takeIf { it !in admitted }?.let { provider.resource(zip, it, budget, EpubImagePixelBudget()) }
         return book
     }
 
@@ -413,12 +416,12 @@ class OfflineNovelResourceProvider(val book: OfflineNovelBook) {
         ZipFile(book.archivePath).use { section(it, index, EpubInspectionBudget(it, ensureActive), resourceUrl) }
 
     internal fun section(zip: ZipFile, index: Int, budget: EpubInspectionBudget,
-                         resourceUrl: (String) -> String = { it }): OfflineNovelSection {
+                         resourceUrl: (String) -> String = { it },
+                         admitted: MutableSet<String> = HashSet()): OfflineNovelSection {
         val path = book.spinePaths.getOrNull(index) ?: unsupportedEpub()
         val document = readEpubXml(zip, path, true, budget)
         if (document.name != "html") unsupportedEpub()
         val pixels = EpubImagePixelBudget()
-        val admitted = HashSet<String>()
         fun resolve(reference: String): String? {
             val entry = try { resolveEpubEntry(path, reference) } catch (_: UnsupportedOfflineFormatException) { return null }
             if (entry !in admitted) {

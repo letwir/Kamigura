@@ -77,7 +77,9 @@ internal fun resolveEpubEntry(baseEntry: String, reference: String): String {
     for (segment in path.split('/')) {
         when (segment) {
             "", "." -> Unit
-            ".." -> if (segments.size <= 1) unsupportedEpub() else segments.removeAt(segments.lastIndex)
+            // Only a pop below the archive root escapes; one ".." from a nested directory
+            // legitimately resolves to a root-level entry (e.g. text/p.html + ../style.css).
+            ".." -> if (segments.isEmpty()) unsupportedEpub() else segments.removeAt(segments.lastIndex)
             else -> segments += segment
         }
     }
