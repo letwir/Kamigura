@@ -22,6 +22,9 @@ import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -39,6 +42,18 @@ import li.mof.kamigura.ProgressDto
 import li.mof.kamigura.normalizeKavitaBaseUrl
 
 private val Context.offlineIssueDataStore by preferencesDataStore("offline_issues")
+
+/** Path case is significant; username is case-insensitive and URL authority normalization belongs to HttpUrl. */
+fun canonicalAccountKey(session: KavitaSession): String {
+    fun sha256(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+    val normalized = normalizeKavitaBaseUrl(session.baseUrl)
+    val identity = if (session.username.isNotBlank()) "user:${session.username.trim().lowercase(java.util.Locale.ROOT)}" else "key:${sha256(session.apiKey)}"
+    val url = normalized.toHttpUrlOrNull()
+        ?: return "v2:" + sha256("raw:${normalized.length}:$normalized${identity.length}:$identity")
+    val authority = "${url.scheme.lowercase()}://${url.username.lowercase()}@${url.host.lowercase()}:${url.port}${url.encodedPath}"
+    return "v2:" + sha256("${authority.length}:$authority${identity.length}:$identity")
+}
 
 internal class UnsupportedOfflineFormatException(message: String) : Exception(message)
 
@@ -77,7 +92,12 @@ data class OfflineIssueRecord(
     val markUnreadPending: Boolean = false,
     val coverPath: String = "",
     // Null denotes a legacy record; empty means the chapter has no displayable label.
-    val menuIssueLabel: String? = null
+    val menuIssueLabel: String? = null,
+    val isNovelEpub: Boolean = false,
+    val localBookScrollId: String? = null,
+    val localProgressRevision: Long = 0L,
+    val serverPageMapVerified: Boolean = false,
+    val accountKey: String = ""
 ) {
     val progressFraction: Float?
         get() = totalBytes.takeIf { it > 0 }?.let {
@@ -89,7 +109,8 @@ data class OfflineChapter(
     val record: OfflineIssueRecord,
     val pages: List<OfflinePage>,
     val dimensions: Map<Int, FileDimensionDto>,
-    val coverPageIndex: Int = 0
+    val coverPageIndex: Int = 0,
+    val novelBook: OfflineNovelBook? = null
 )
 
 fun OfflineIssueRecord.localCoverFile(): File? =
@@ -97,8 +118,15 @@ fun OfflineIssueRecord.localCoverFile(): File? =
         ?.let(::File)
         ?.takeIf { it.isFile && it.length() > 0 }
 
+internal fun OfflineIssueRecord.acknowledgeProgress(progressSynced: Boolean, persistedRevision: Long?,
+                                                   markedRead: Boolean, markedUnread: Boolean): OfflineIssueRecord = copy(
+    progressPending = if (progressSynced && persistedRevision != null && localProgressRevision == persistedRevision) false else progressPending,
+    markReadPending = if (markedRead) false else markReadPending,
+    markUnreadPending = if (markedUnread) false else markUnreadPending
+)
+
 private fun OfflineIssueRecord.matches(key: String, chapterId: Int): Boolean =
-    serverKey == key && this.chapterId == chapterId
+    accountKey.isNotEmpty() && accountKey == key && this.chapterId == chapterId
 
 sealed interface OfflinePage {
     val index: Int
@@ -140,6 +168,8 @@ class OfflineIssueRepository(context: Context) {
     private val manager = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
     private val recordsKey = stringPreferencesKey("records")
     private val json = Json { ignoreUnknownKeys = true }
+    private val bookmarks by lazy { OfflineNovelBookmarksStore(appContext) }
+    fun novelBookmarksStore(): OfflineNovelBookmarksStore = bookmarks
 
     fun observe(session: KavitaSession, chapterId: Int): Flow<OfflineIssueRecord?> {
         val key = sessionKey(session)
@@ -154,7 +184,7 @@ class OfflineIssueRepository(context: Context) {
         val key = sessionKey(session)
         return appContext.offlineIssueDataStore.data.map { preferences ->
             decode(preferences[recordsKey])
-                .filter { it.serverKey == key && it.status == OfflineDownloadStatus.Ready }
+                .filter { it.accountKey == key && it.status == OfflineDownloadStatus.Ready }
                 .sortedWith(compareBy<OfflineIssueRecord> { it.seriesName.lowercase() }
                     .thenBy { it.volumeId }
                     .thenBy { it.chapterId })
@@ -164,7 +194,7 @@ class OfflineIssueRepository(context: Context) {
     fun observeDownloadQueue(session: KavitaSession): Flow<List<OfflineIssueRecord>> {
         val key = sessionKey(session)
         return appContext.offlineIssueDataStore.data.map { preferences ->
-            downloadQueueRecords(decode(preferences[recordsKey]), key)
+            downloadQueueRecords(decode(preferences[recordsKey]).filter { it.accountKey == key }, key)
         }
     }
 
@@ -230,6 +260,7 @@ class OfflineIssueRepository(context: Context) {
         val downloadId = manager.enqueue(request)
         val record = OfflineIssueRecord(
             serverKey = key,
+            accountKey = key,
             chapterId = chapterId,
             libraryId = libraryId,
             seriesId = seriesId,
@@ -240,6 +271,10 @@ class OfflineIssueRepository(context: Context) {
             archivePath = archive.absolutePath,
             expectedPageCount = expectedPageCount?.coerceAtLeast(0) ?: 0,
             localPage = previous?.localPage ?: 0,
+            isNovelEpub = previous?.isNovelEpub ?: false,
+            localBookScrollId = previous?.localBookScrollId,
+            localProgressRevision = previous?.localProgressRevision ?: 0L,
+            serverPageMapVerified = false,
             progressPending = previous?.progressPending ?: false,
             markReadPending = previous?.markReadPending ?: false,
             markUnreadPending = previous?.markUnreadPending ?: false,
@@ -309,7 +344,8 @@ class OfflineIssueRepository(context: Context) {
             val archive = File(reconciled.archivePath)
             val chapter = OfflinePageIndex.read(archive, reconciled) ?: runCatching {
                 val stamp = OfflineArchiveStamp.read(archive)
-                inspectOfflineFile(archive, reconciled).also { savePageIndex(archive, stamp, it) }
+                val context = currentCoroutineContext()
+                inspectOfflineFile(archive, reconciled) { context.ensureActive() }.also { savePageIndex(archive, stamp, it) }
             }
                 .onFailure { KamiguraLog.w("Could not inspect local offline chapter $chapterId.", it) }
                 .getOrNull()
@@ -323,15 +359,29 @@ class OfflineIssueRepository(context: Context) {
             chapter
         }
 
+    /** Positive online evidence only; no reset-to-true default on reopen. */
+    suspend fun verifyNovelPageMap(session: KavitaSession, chapterId: Int, serverPages: Int): Boolean {
+        val chapter = localChapter(session, chapterId) ?: return false
+        val book = chapter.novelBook ?: return false
+        if (serverPages <= 0 || serverPages != book.spinePaths.size) return false
+        mutateRecord(sessionKey(session), chapterId) { it.copy(serverPageMapVerified = true) }
+        val verified = chapter.copy(record = chapter.record.copy(serverPageMapVerified = true),
+            novelBook = book.copy(serverPageMapVerified = true))
+        val archive = File(book.archivePath)
+        savePageIndex(archive, OfflineArchiveStamp.read(archive), verified)
+        return true
+    }
+
     suspend fun ensureLocalCovers(session: KavitaSession) = withContext(Dispatchers.IO) {
         val key = sessionKey(session)
         records()
-            .filter { it.serverKey == key && it.status == OfflineDownloadStatus.Ready }
+            .filter { it.accountKey == key && it.status == OfflineDownloadStatus.Ready }
             .forEach { record ->
                 if (record.localCoverFile() != null) return@forEach
                 runCatching {
                     val archive = File(record.archivePath)
-                    val chapter = inspectOfflineFile(archive, record)
+                    val context = currentCoroutineContext()
+                    val chapter = inspectOfflineFile(archive, record) { context.ensureActive() }
                     createLocalCover(record, chapter)
                 }.onFailure {
                     KamiguraLog.w("Could not create local cover for chapter ${record.chapterId}.", it)
@@ -345,17 +395,23 @@ class OfflineIssueRepository(context: Context) {
         session: KavitaSession,
         chapterId: Int,
         page: Int,
-        markRead: Boolean = false
-    ) {
+        markRead: Boolean = false,
+        bookScrollId: String? = null
+    ): Long {
         val key = sessionKey(session)
+        var persistedRevision = -1L
         mutateRecord(key, chapterId) { record ->
+            persistedRevision = Math.addExact(record.localProgressRevision, 1L)
             record.copy(
                 localPage = page.coerceAtLeast(0),
+                localBookScrollId = bookScrollId,
+                localProgressRevision = persistedRevision,
                 progressPending = true,
                 markReadPending = record.markReadPending || markRead,
                 markUnreadPending = if (markRead) false else record.markUnreadPending
             )
         }
+        return persistedRevision
     }
 
     suspend fun markLocalUnread(session: KavitaSession, chapterId: Int) {
@@ -363,6 +419,8 @@ class OfflineIssueRepository(context: Context) {
         mutateRecord(key, chapterId) { record ->
             record.copy(
                 localPage = 0,
+                localBookScrollId = null,
+                localProgressRevision = Math.addExact(record.localProgressRevision, 1L),
                 progressPending = true,
                 markReadPending = false,
                 markUnreadPending = true
@@ -373,19 +431,17 @@ class OfflineIssueRepository(context: Context) {
     suspend fun markProgressSynced(
         session: KavitaSession,
         chapterId: Int,
-        expectedPage: Int,
+        expectedPage: Int = -1,
         markedRead: Boolean = false,
-        markedUnread: Boolean = false
+        markedUnread: Boolean = false,
+        progressSynced: Boolean = false,
+        persistedRevision: Long? = null
     ) {
         val key = sessionKey(session)
         appContext.offlineIssueDataStore.edit { preferences ->
             val updated = decode(preferences[recordsKey]).mapNotNull { record ->
                 if (!record.matches(key, chapterId)) return@mapNotNull record
-                val next = record.copy(
-                    progressPending = if (record.localPage == expectedPage) false else record.progressPending,
-                    markReadPending = if (markedRead) false else record.markReadPending,
-                    markUnreadPending = if (markedUnread) false else record.markUnreadPending
-                )
+                val next = record.acknowledgeProgress(progressSynced, persistedRevision, markedRead, markedUnread)
                 next.takeUnless {
                     it.status == OfflineDownloadStatus.Removed &&
                         !it.progressPending &&
@@ -400,7 +456,10 @@ class OfflineIssueRepository(context: Context) {
     suspend fun syncPending(session: KavitaSession, api: KavitaApi) {
         val key = sessionKey(session)
         val pending = records().filter {
-            it.serverKey == key &&
+            val novelPending = it.isNovelEpub || it.localBookScrollId != null
+            val inFlightDownload = it.status == OfflineDownloadStatus.Queued || it.status == OfflineDownloadStatus.Downloading
+            it.accountKey == key &&
+                (!novelPending || (it.serverPageMapVerified && !inFlightDownload)) &&
                 (it.progressPending || it.markReadPending || it.markUnreadPending)
         }
         pending.forEach { record ->
@@ -411,7 +470,8 @@ class OfflineIssueRepository(context: Context) {
                         seriesId = record.seriesId,
                         volumeId = record.volumeId,
                         chapterId = record.chapterId,
-                        pageNum = record.localPage
+                        pageNum = record.localPage,
+                        bookScrollId = record.localBookScrollId
                     )
                 )
             }.onFailure {
@@ -447,15 +507,21 @@ class OfflineIssueRepository(context: Context) {
                     session = session,
                     chapterId = record.chapterId,
                     expectedPage = record.localPage,
+                    progressSynced = progressSaved,
+                    persistedRevision = record.localProgressRevision,
                     markedRead = record.markReadPending && readMarked,
                     markedUnread = record.markUnreadPending && unreadMarked
                 )
             }
         }
+        bookmarks.syncPendingForAccount(session, api, records().filter {
+            it.accountKey == key && it.serverPageMapVerified && it.status != OfflineDownloadStatus.Removed
+        }.map { it.chapterId }.toSet())
     }
 
     suspend fun remove(session: KavitaSession, chapterId: Int) = withContext(Dispatchers.IO) {
         val key = sessionKey(session)
+        bookmarks.clear(key, chapterId)
         val record = current(key, chapterId) ?: return@withContext
         if (record.downloadId > 0) manager.remove(record.downloadId)
         removeFiles(record)
@@ -486,9 +552,10 @@ class OfflineIssueRepository(context: Context) {
             val archive = File(record.archivePath)
             require(archive.isFile) { "Downloaded file was not found" }
             val stamp = OfflineArchiveStamp.read(archive)
-            val chapter = inspectOfflineFile(archive, record)
+            val context = currentCoroutineContext()
+            val chapter = inspectOfflineFile(archive, record) { context.ensureActive() }
             require(chapter.pages.isNotEmpty()) { "This downloaded format is not supported for offline reading" }
-            require(record.expectedPageCount <= 0 || chapter.pages.size == record.expectedPageCount) {
+            require(chapter.novelBook != null || record.expectedPageCount <= 0 || chapter.pages.size == record.expectedPageCount) {
                 "Downloaded file is incomplete (${chapter.pages.size}/${record.expectedPageCount} pages)"
             }
             val coverPath = runCatching {
@@ -501,6 +568,8 @@ class OfflineIssueRepository(context: Context) {
             update(record.copy(
                 status = OfflineDownloadStatus.Ready,
                 pageCount = chapter.pages.size,
+                isNovelEpub = chapter.novelBook != null,
+                serverPageMapVerified = chapter.novelBook?.serverPageMapVerified ?: true,
                 coverPath = coverPath,
                 errorMessage = null
             ))
@@ -523,7 +592,7 @@ class OfflineIssueRepository(context: Context) {
             OfflinePageIndex.delete(archive)
         }
         record.coverPath.takeIf { it.isNotBlank() }?.let(::File)?.delete()
-        coverFile(record.serverKey, record.chapterId).delete()
+        coverFile(record.accountKey, record.chapterId).delete()
     }
 
     private fun savePageIndex(archive: File, stamp: OfflineArchiveStamp?, chapter: OfflineChapter) {
@@ -537,20 +606,26 @@ class OfflineIssueRepository(context: Context) {
         appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: appContext.filesDir
 
     private fun archiveFile(key: String, chapterId: Int): File =
-        File(downloadDirectory(), "kamigura-$key-$chapterId.zip")
+        File(downloadDirectory(), "kamigura-${key.replace(':', '-')}-$chapterId.zip")
 
     private fun coverFile(key: String, chapterId: Int): File =
-        File(downloadDirectory(), "kamigura-$key-$chapterId-cover.jpg")
+        File(downloadDirectory(), "kamigura-${key.replace(':', '-')}-$chapterId-cover.jpg")
 
     private suspend fun createLocalCover(
         record: OfflineIssueRecord,
         chapter: OfflineChapter
     ): File? {
-        val page = chapter.pages.getOrNull(chapter.coverPageIndex) ?: chapter.pages.firstOrNull()
-            ?: return null
-        val source = decodeOfflineCoverPage(page, CoverMaxWidth, CoverMaxHeight) ?: return null
+        val source = if (chapter.novelBook != null) {
+            val cover = chapter.novelBook.coverEntryPath ?: return null
+            val resource = OfflineNovelResourceProvider(chapter.novelBook).resource(cover)
+            if (resource.mimeType == "image/svg+xml") return null
+            BitmapFactory.decodeByteArray(resource.bytes, 0, resource.bytes.size) ?: return null
+        } else {
+            val page = chapter.pages.getOrNull(chapter.coverPageIndex) ?: chapter.pages.firstOrNull() ?: return null
+            decodeOfflineCoverPage(page, CoverMaxWidth, CoverMaxHeight) ?: return null
+        }
         var output: Bitmap? = null
-        val target = coverFile(record.serverKey, record.chapterId)
+        val target = coverFile(record.accountKey, record.chapterId)
         val temporary = File(target.parentFile, "${target.name}.tmp")
         return try {
             val scale = minOf(
@@ -589,26 +664,36 @@ class OfflineIssueRepository(context: Context) {
         }
     }
 
-    internal fun inspectOfflineFile(file: File, record: OfflineIssueRecord): OfflineChapter {
+    internal fun inspectOfflineFile(file: File, record: OfflineIssueRecord, ensureActive: () -> Unit = {}): OfflineChapter {
+        ensureActive()
         require(file.isFile) { "Offline file is missing" }
         val signature = file.inputStream().buffered().use { input ->
             ByteArray(4).also { input.read(it) }
         }
         return when {
             signature.contentEquals(pdfSignature) -> inspectPdf(file, record)
-            signature[0] == 0x50.toByte() && signature[1] == 0x4B.toByte() -> inspectArchive(file, record)
+            signature[0] == 0x50.toByte() && signature[1] == 0x4B.toByte() -> inspectArchive(file, record, ensureActive)
             else -> throw UnsupportedOfflineFormatException(
                 "Offline reading currently supports CBZ/ZIP and PDF files"
             )
         }
     }
 
-    private fun inspectArchive(file: File, record: OfflineIssueRecord): OfflineChapter {
+    private fun inspectArchive(file: File, record: OfflineIssueRecord, ensureActive: () -> Unit): OfflineChapter {
         ZipFile(file).use { zip ->
-            zip.getEntry("mimetype")?.let { mimetype ->
-                val value = zip.getInputStream(mimetype).bufferedReader().use { it.readText().trim() }
+            val budget = EpubInspectionBudget(zip, ensureActive)
+            zip.getEntry("mimetype")?.let {
+                val value = budget.read("mimetype", 64).toString(Charsets.UTF_8).trim()
                 if (value == "application/epub+zip") {
-                    return inspectImageEpub(zip, file, record)
+                    try { return inspectImageEpub(zip, file, record, budget) }
+                    catch (_: UnsupportedOfflineFormatException) {
+                        val parsed = OfflineNovelEpub.inspect(zip, file, record.expectedPageCount, budget)
+                        val book = parsed.copy(serverPageMapVerified = parsed.serverPageMapVerified || (record.isNovelEpub && record.serverPageMapVerified))
+                        val novelRecord = record.copy(isNovelEpub = true, serverPageMapVerified = book.serverPageMapVerified)
+                        return OfflineChapter(novelRecord, book.spinePaths.mapIndexed { index, path ->
+                            OfflinePage.ArchiveEntry(file.absolutePath, path, index)
+                        }, emptyMap(), novelBook = book)
+                    }
                 }
             }
             val candidates = zip.entries().asSequence()
@@ -618,7 +703,12 @@ class OfflineIssueRepository(context: Context) {
                 .sortedWith { left, right -> compareNaturalFileNames(left.name, right.name) }
                 .toList()
             val entries = candidates.mapNotNull { entry ->
-                val (width, height) = zip.imageBounds(entry) ?: return@mapNotNull null
+                budget.checkActive()
+                val bytes = budget.read(entry.name, 24 * 1024 * 1024)
+                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                if (options.outWidth <= 0 || options.outHeight <= 0) return@mapNotNull null
+                val (width, height) = options.outWidth to options.outHeight
                 Triple(entry, width, height)
             }
             val pages = entries.mapIndexed { index, entryInfo ->
@@ -633,7 +723,7 @@ class OfflineIssueRepository(context: Context) {
                     isWide = width > height
                 )
             }.toMap()
-            val coverPageIndex = comicInfoFrontCoverIndex(zip)
+            val coverPageIndex = comicInfoFrontCoverIndex(zip, budget)
                 ?.takeIf { it in pages.indices }
                 ?: 0
             // ComicInfo front-cover metadata wins over filename order because fan-made archives often mix naming schemes.
@@ -641,10 +731,13 @@ class OfflineIssueRepository(context: Context) {
         }
     }
 
-    private fun inspectImageEpub(zip: ZipFile, file: File, record: OfflineIssueRecord): OfflineChapter {
-        val entries = offlineEpubImageEntries(zip)
+    private fun inspectImageEpub(zip: ZipFile, file: File, record: OfflineIssueRecord, budget: EpubInspectionBudget): OfflineChapter {
+        val entries = offlineEpubImageEntries(zip, budget)
         val dimensions = entries.mapIndexed { index, name ->
-            val (width, height) = zip.imageBounds(zip.getEntry(name))
+            val admitted = OfflineEpubImageAdmission.admit(budget.read(name, 24 * 1024 * 1024), name, EpubImagePixelBudget())
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(admitted, 0, admitted.size, options)
+            val (width, height) = (options.outWidth to options.outHeight).takeIf { it.first > 0 && it.second > 0 }
                 ?: throw UnsupportedOfflineFormatException(UnsupportedOfflineEpubMessage)
             index to FileDimensionDto(
                 width = width,
@@ -662,14 +755,15 @@ class OfflineIssueRepository(context: Context) {
         )
     }
 
-    private fun comicInfoFrontCoverIndex(zip: ZipFile): Int? {
+    private fun comicInfoFrontCoverIndex(zip: ZipFile, budget: EpubInspectionBudget): Int? {
         val comicInfo = zip.entries().asSequence().firstOrNull { entry ->
             !entry.isDirectory && entry.name.substringAfterLast('/')
                 .equals("ComicInfo.xml", ignoreCase = true)
         } ?: return null
+        val bytes = budget.read(comicInfo.name, 4 * 1024 * 1024)
         return runCatching {
             val parser = Xml.newPullParser()
-            zip.getInputStream(comicInfo).use { input ->
+            bytes.inputStream().use { input ->
                 parser.setInput(input, "UTF-8")
                 while (parser.eventType != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
                     if (
@@ -723,14 +817,17 @@ class OfflineIssueRepository(context: Context) {
     }
 
     private suspend fun put(record: OfflineIssueRecord) {
+        require(record.accountKey.startsWith("v2:") && record.accountKey == record.serverKey) { "Legacy offline record is quarantined" }
         appContext.offlineIssueDataStore.edit { preferences ->
             val records = decode(preferences[recordsKey])
             val existing = records.firstOrNull {
-                it.matches(record.serverKey, record.chapterId)
+                it.matches(record.accountKey, record.chapterId)
             }
             val latest = existing?.let {
                 record.copy(
                     localPage = it.localPage,
+                    localBookScrollId = it.localBookScrollId,
+                    localProgressRevision = it.localProgressRevision,
                     progressPending = it.progressPending,
                     markReadPending = it.markReadPending,
                     markUnreadPending = it.markUnreadPending
@@ -738,7 +835,7 @@ class OfflineIssueRepository(context: Context) {
             } ?: record
             preferences[recordsKey] = encode(
                 records.filterNot {
-                    it.matches(record.serverKey, record.chapterId)
+                    it.matches(record.accountKey, record.chapterId)
                 } + latest
             )
         }
@@ -783,19 +880,7 @@ class OfflineIssueRepository(context: Context) {
         private const val CoverMaxHeight = 900
         private const val CoverJpegQuality = 88
 
-        fun sessionKey(session: KavitaSession): String {
-            val identity = session.username.trim().lowercase().ifBlank {
-                MessageDigest.getInstance("SHA-256")
-                    .digest(session.apiKey.toByteArray())
-                    .take(8)
-                    .joinToString("") { "%02x".format(it) }
-            }
-            val normalized = "${normalizeKavitaBaseUrl(session.baseUrl).lowercase()}|$identity"
-            return MessageDigest.getInstance("SHA-256")
-                .digest(normalized.toByteArray())
-                .take(8)
-                .joinToString("") { "%02x".format(it) }
-        }
+        fun sessionKey(session: KavitaSession): String = canonicalAccountKey(session)
 
         internal fun hasEnoughOfflineStorage(
             expectedBytes: Long,
@@ -878,7 +963,11 @@ private fun decodeArchivePage(
     if (!archive.isFile) return null
     return ZipFile(archive).use { zip ->
         val entry = zip.getEntry(page.entryName) ?: return@use null
-        val (width, height) = zip.imageBounds(entry) ?: return@use null
+        val budget = EpubInspectionBudget(zip)
+        val bytes = OfflineEpubImageAdmission.admit(budget.read(entry.name, 24 * 1024 * 1024), entry.name, EpubImagePixelBudget())
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val (width, height) = bounds.outWidth to bounds.outHeight
         val options = BitmapFactory.Options().apply {
             inSampleSize = calculateInSampleSize(
                 width = width,
@@ -887,7 +976,7 @@ private fun decodeArchivePage(
                 targetHeight = targetHeight
             )
         }
-        zip.getInputStream(entry).use { BitmapFactory.decodeStream(it, null, options) }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
     }
 }
 

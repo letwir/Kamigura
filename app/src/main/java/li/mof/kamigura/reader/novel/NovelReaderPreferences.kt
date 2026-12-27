@@ -3,6 +3,7 @@ package li.mof.kamigura.reader.novel
 import androidx.compose.ui.graphics.toArgb
 import li.mof.kamigura.PageBackground
 import li.mof.kamigura.NovelSettings
+import li.mof.kamigura.NovelReadingMode
 import li.mof.kamigura.NovelMargins
 import li.mof.kamigura.NovelFontSizeRange
 import li.mof.kamigura.NovelLineSpacingRange
@@ -11,7 +12,7 @@ import li.mof.kamigura.UserReadingProfileDto
 import li.mof.kamigura.reader.readerPageBackgroundColor
 
 internal data class NovelReaderOverrides(val writingStyle: Int? = null, val fontSize: Int? = null,
-    val background: PageBackground? = null)
+    val background: PageBackground? = null, val readingMode: NovelReadingMode? = null)
 
 internal data class NovelReaderPreferences(
     val writingStyle: Int = 0,
@@ -22,8 +23,10 @@ internal data class NovelReaderPreferences(
     val background: PageBackground = PageBackground.Paper,
     val usePureColors: Boolean = false,
     val automaticWritingStyle: Boolean = false,
-    val fonts: NovelSettings = NovelSettings()
+    val fonts: NovelSettings = NovelSettings(),
+    val readingMode: NovelReadingMode = NovelReadingMode.Paged
 ) {
+    val isScrollMode: Boolean get() = readingMode == NovelReadingMode.Scroll
     val vertical: Boolean get() = writingStyle == 1
     val rightToLeft: Boolean get() = vertical || readingDirection == 1
 }
@@ -38,6 +41,7 @@ internal fun resolveNovelReaderPreferences(
         ?: activeProfile?.bookReaderWritingStyle?.takeIf { it in 0..1 }
     return NovelReaderPreferences(
         writingStyle = requestedStyle ?: if (novelSettings.writingStyle == NovelWritingStyle.Vertical) 1 else 0,
+        readingMode = overrides?.readingMode ?: novelSettings.readingMode,
         automaticWritingStyle = requestedStyle == null,
         fontSize = overrides?.fontSize?.takeIf { it in 1..1000 }
             ?: novelSettings.fontSize.coerceIn(NovelFontSizeRange),

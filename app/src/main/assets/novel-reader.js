@@ -26,7 +26,8 @@
     const rules = authoredRules();
     const proseElements = [root, ...root.querySelectorAll('*')].filter(element => !element.closest('svg,style,script'));
     // The wrapper supplies only a fallback; scoped book CSS participates in the normal cascade.
-    const authoredVertical = getComputedStyle(root).writingMode.startsWith('vertical');
+    const authoredVertical = getComputedStyle(root).writingMode.startsWith('vertical') ||
+        (root.firstElementChild?.matches('div') === true && getComputedStyle(root.firstElementChild).writingMode.startsWith('vertical'));
     const families = value => (value.match(/"[^"]*"|'[^']*'|[^,]+/g) || []).map(name => name.trim().replace(/^["']|["']$/g, ''));
     const embeddedFamilies = new Set(rules.filter(rule => rule.type === CSSRule.FONT_FACE_RULE && /url\(/i.test(rule.style.getPropertyValue('src')))
         .flatMap(rule => families(rule.style.getPropertyValue('font-family'))).map(name => name.toLowerCase()));
@@ -83,6 +84,10 @@
     }
     setColors(window.novelColors.background, window.novelColors.text);
     let screen = 0, count = 1, vertical = false, width = 1, height = 1;
+    let readingMode = window.novelReadingMode === 'scroll' ? 'scroll' : 'paged';
+    let stateSeq = 0;
+    let verticalScrollConvention = 'negative';
+    function isScrollMode() { return readingMode === 'scroll'; }
     let resizeTimer;
     let pagePadding = { left: 0, top: 0, right: 0, bottom: 0 };
     const textNodes = (() => {
@@ -241,19 +246,73 @@
     }
     function linkRegions() {
         const regions = [];
-        for (const link of root.querySelectorAll('a[href],a[kavita-page],a[kavita-note-ref]')) {
+        for (const link of root.querySelectorAll('a[href],a[kavita-page],a[kavita-note-ref],a[data-kamigura-page]')) {
             const style = getComputedStyle(link);
             if (style.visibility !== 'visible' || style.pointerEvents === 'none' || link.closest('.visually-hidden')) continue;
+            const hasKamiguraPage = link.hasAttribute('data-kamigura-page');
+            const page = hasKamiguraPage ? link.getAttribute('data-kamigura-page') : link.getAttribute('kavita-page');
+            const part = hasKamiguraPage
+                ? link.getAttribute('data-kamigura-part')
+                : (link.getAttribute('kavita-part') ?? link.getAttribute('data-kamigura-part'));
             for (const rect of link.getClientRects()) {
                 const left = Math.max(pagePadding.left, rect.left), top = Math.max(pagePadding.top, rect.top);
                 const right = Math.min(innerWidth - pagePadding.right, rect.right), bottom = Math.min(innerHeight - pagePadding.bottom, rect.bottom);
                 if (right <= left || bottom <= top) continue;
                 regions.push({ left: left / innerWidth, top: top / innerHeight, right: right / innerWidth,
-                    bottom: bottom / innerHeight, page: link.getAttribute('kavita-page'),
-                    part: link.getAttribute('kavita-part'), href: link.getAttribute('href'), note: link.hasAttribute('kavita-note-ref') });
+                    bottom: bottom / innerHeight, page, part,
+                    href: link.getAttribute('href'), note: link.hasAttribute('kavita-note-ref') });
             }
         }
         return regions;
+    }
+    function detectVerticalScrollConvention(el, maxPx) {
+        if (maxPx <= 0) { verticalScrollConvention = 'negative'; return; }
+        el.scrollLeft = -1;
+        if (el.scrollLeft < 0) {
+            verticalScrollConvention = 'negative';
+        } else {
+            el.scrollLeft = 0;
+            const bookRect = book.getBoundingClientRect();
+            verticalScrollConvention = Math.abs(bookRect.right - innerWidth) <= Math.abs(bookRect.left)
+                ? 'reverse' : 'ltr';
+        }
+    }
+    function scrollMetrics() {
+        if (!isScrollMode()) {
+            return { offsetPx: 0, maxPx: 0, atStart: screen <= 0, atEnd: screen >= count - 1 };
+        }
+        const el = document.scrollingElement || document.documentElement;
+        if (vertical) {
+            const maxPx = Math.max(0, el.scrollWidth - el.clientWidth);
+            let offsetPx = 0;
+            if (maxPx > 0) {
+                const raw = el.scrollLeft;
+                if (verticalScrollConvention === 'negative') offsetPx = -raw;
+                else if (verticalScrollConvention === 'reverse') offsetPx = raw;
+                else offsetPx = maxPx - raw;
+            }
+            offsetPx = Math.max(0, Math.min(maxPx, offsetPx));
+            return { offsetPx, maxPx, atStart: offsetPx <= 2, atEnd: maxPx - offsetPx <= 2 };
+        }
+        const maxPx = Math.max(0, el.scrollHeight - el.clientHeight);
+        const offsetPx = Math.max(0, Math.min(maxPx, el.scrollTop));
+        return { offsetPx, maxPx, atStart: offsetPx <= 2, atEnd: maxPx - offsetPx <= 2 };
+    }
+    function scrollToOffset(offsetPx) {
+        const el = document.scrollingElement || document.documentElement;
+        if (vertical) {
+            const maxPx = Math.max(0, el.scrollWidth - el.clientWidth);
+            const clamped = Math.max(0, Math.min(maxPx, offsetPx));
+            const left = verticalScrollConvention === 'negative' ? -clamped
+                : verticalScrollConvention === 'reverse' ? clamped
+                : maxPx - clamped;
+            window.scrollTo(left, 0);
+        } else {
+            const maxPx = Math.max(0, el.scrollHeight - el.clientHeight);
+            const clamped = Math.max(0, Math.min(maxPx, offsetPx));
+            window.scrollTo(0, clamped);
+        }
+        updateImageMarkers();
     }
     let lastLocation = null;
     function location(index) {
@@ -264,8 +323,10 @@
             const middle = Math.floor((low + high) / 2), range = document.createRange();
             range.setStart(node, middle); range.setEnd(node, Math.min(node.length, middle + 1));
             const rect = range.getBoundingClientRect();
-            const coordinate = vertical ? rect.top : rect.left;
-            if (coordinate < 0) low = middle + 1; else high = middle;
+            const before = isScrollMode()
+                ? (vertical ? rect.left >= width - pagePadding.right : rect.bottom <= pagePadding.top)
+                : ((vertical ? rect.top : rect.left) < 0);
+            if (before) low = middle + 1; else high = middle;
         }
         return JSON.stringify({ text: index, offset: low });
     }
@@ -419,10 +480,32 @@
         return illustrationRegions();
     }
     function state(useIndex = false) {
-        const index = firstVisibleText(useIndex);
+        const metrics = scrollMetrics();
+        if (isScrollMode()) {
+            const viewportSpan = Math.max(1, vertical ? width : height);
+            const contentSpan = viewportSpan + metrics.maxPx;
+            count = Math.max(1, Math.ceil(contentSpan / viewportSpan - 0.01));
+            screen = metrics.atStart ? 0 : metrics.atEnd ? count - 1
+                : Math.min(count - 1, Math.max(0, Math.floor(metrics.offsetPx / viewportSpan)));
+        }
+        const index = firstVisibleText(useIndex && !isScrollMode());
         // Reflow may reveal an earlier page start; don't walk backward on each reflow.
         if (lastLocation == null) lastLocation = location(index);
-        return { screen, count, vertical, anchor: anchor(index), location: lastLocation, links: linkRegions() };
+        return {
+            documentId: window.novelDocumentId || '',
+            stateSeq: ++stateSeq,
+            screen,
+            count,
+            vertical,
+            readingMode,
+            scrollAtStart: metrics.atStart,
+            scrollAtEnd: metrics.atEnd,
+            scrollOffsetPx: metrics.offsetPx,
+            scrollMaxPx: metrics.maxPx,
+            anchor: anchor(index),
+            location: lastLocation,
+            links: linkRegions()
+        };
     }
     let spacingOverrides = [];
     const imageStyles = new WeakMap();
@@ -462,6 +545,7 @@
             if (show) {
                 const left = Math.max(box.left, pagePadding.left), right = Math.min(box.right, width - pagePadding.right);
                 const top = Math.max(box.top, pagePadding.top), bottom = Math.min(box.bottom, height - pagePadding.bottom);
+                entry.marker.style.position = isScrollMode() ? 'fixed' : '';
                 entry.marker.style.left = (left + right) / 2 + 'px';
                 entry.marker.style.top = (top + bottom) / 2 + 'px';
             }
@@ -639,8 +723,12 @@
     }
     function fitImages() {
         const style = getComputedStyle(book);
-        const availableWidth = Math.max(1, book.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
-        const availableHeight = Math.max(1, book.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom));
+        const availableWidth = isScrollMode()
+            ? Math.max(1, width - pagePadding.left - pagePadding.right)
+            : Math.max(1, book.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
+        const availableHeight = isScrollMode()
+            ? Math.max(1, height - pagePadding.top - pagePadding.bottom)
+            : Math.max(1, book.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom));
         imageViewport = { availableWidth, availableHeight };
         frozenImages.clear();
         for (const image of root.querySelectorAll('img,svg')) {
@@ -700,6 +788,7 @@
         // This layout consumes the current viewport; an older resize must not undo a later jump.
         clearTimeout(resizeTimer);
         restoreIllustrationLayout();
+        const viewport = document.getElementById('novel-viewport');
         readerStyle(book, 'transform', 'none');
         readerStyle(book, 'column-width', '');
         readerStyle(book, 'column-count', '');
@@ -716,7 +805,91 @@
         const edge = name => Math.max(margin, (cutout[name] || 0) > 0 ? cutout[name] + 8 : 0);
         const left = edge('left'), top = edge('top'), right = edge('right'), bottom = edge('bottom');
         pagePadding = { left, top, right, bottom };
-        readerStyle(document.getElementById('novel-viewport'), 'clip-path', `inset(${top}px ${right}px ${bottom}px ${left}px)`);
+        if (isScrollMode()) {
+            // Document root (html/body = WebView root scrollport) is the sole scroll owner.
+            readerStyle(viewport, 'position', 'static');
+            readerStyle(viewport, 'inset', 'auto');
+            readerStyle(viewport, 'overflow', 'visible');
+            readerStyle(viewport, 'clip-path', 'none');
+            readerStyle(book, 'box-sizing', 'border-box');
+            readerStyle(book, 'column-width', 'auto');
+            readerStyle(book, 'column-count', 'auto');
+            readerStyle(book, 'column-gap', '');
+            readerStyle(book, 'column-fill', '');
+            readerStyle(book, 'padding', `${top}px ${right}px ${bottom}px ${left}px`);
+            readerStyle(book, 'transform', 'none');
+            if (vertical) {
+                for (const el of [document.documentElement, document.body]) {
+                    readerStyle(el, 'writing-mode', 'vertical-rl');
+                    readerStyle(el, 'height', '100vh');
+                    readerStyle(el, 'width', 'max-content');
+                    readerStyle(el, 'min-width', '100vw');
+                    readerStyle(el, 'min-height', '');
+                    readerStyle(el, 'overflow-x', 'auto');
+                    readerStyle(el, 'overflow-y', 'hidden');
+                }
+                readerStyle(viewport, 'height', '100%');
+                readerStyle(book, 'height', '100%');
+                readerStyle(book, 'width', 'max-content');
+                readerStyle(book, 'min-width', '100vw');
+                readerStyle(book, 'min-height', '');
+            } else {
+                for (const el of [document.documentElement, document.body]) {
+                    readerStyle(el, 'writing-mode', 'horizontal-tb');
+                    readerStyle(el, 'width', '100%');
+                    readerStyle(el, 'height', 'auto');
+                    readerStyle(el, 'min-width', '');
+                    readerStyle(el, 'min-height', '100vh');
+                    readerStyle(el, 'overflow-x', 'hidden');
+                    readerStyle(el, 'overflow-y', 'auto');
+                }
+                readerStyle(viewport, 'height', '');
+                readerStyle(book, 'width', '100%');
+                readerStyle(book, 'height', 'auto');
+                readerStyle(book, 'min-width', '');
+                readerStyle(book, 'min-height', '');
+            }
+            fitImages();
+            textIndex = null;
+            textIndexWaiting = false;
+            const el = document.scrollingElement || document.documentElement;
+            if (vertical) detectVerticalScrollConvention(el, Math.max(0, el.scrollWidth - el.clientWidth));
+            scrollToOffset(0);
+            const metricsAtStart = scrollMetrics();
+            const preciseTarget = resolveLocation(precise);
+            const target = preciseTarget || resolve(xpath);
+            if (last) {
+                scrollToOffset(metricsAtStart.maxPx);
+            } else if (target && target !== root) {
+                const rect = startRect(target);
+                if (rect) {
+                    const targetOffset = vertical
+                        ? (width - pagePadding.right) - rect.right
+                        : rect.top - pagePadding.top;
+                    scrollToOffset(targetOffset);
+                }
+            }
+            lastLocation = !last && preciseTarget != null ? precise : null;
+            window.novelReader.ready = true;
+            return state();
+        }
+        for (const el of [document.documentElement, document.body]) {
+            readerStyle(el, 'writing-mode', '');
+            readerStyle(el, 'width', '100%');
+            readerStyle(el, 'height', '100vh');
+            readerStyle(el, 'min-width', '');
+            readerStyle(el, 'min-height', '');
+            readerStyle(el, 'overflow-x', '');
+            readerStyle(el, 'overflow-y', '');
+        }
+        if (scrollX || scrollY) window.scrollTo(0, 0);
+        readerStyle(viewport, 'position', 'fixed');
+        readerStyle(viewport, 'inset', '0');
+        readerStyle(viewport, 'overflow', 'hidden');
+        readerStyle(viewport, 'height', '');
+        readerStyle(viewport, 'clip-path', `inset(${top}px ${right}px ${bottom}px ${left}px)`);
+        readerStyle(book, 'min-width', '');
+        readerStyle(book, 'min-height', '');
         readerStyle(book, 'box-sizing', 'border-box');
         readerStyle(book, 'column-fill', 'auto');
         readerStyle(book, 'padding', `${top}px ${right}px ${bottom}px ${left}px`);
@@ -752,7 +925,8 @@
         return state();
     }
     function relayout(change) {
-        const index = firstVisibleText(), xpath = anchor(index), precise = lastLocation ?? location(index);
+        const index = firstVisibleText(), xpath = anchor(index);
+        const precise = isScrollMode() ? location(index) : (lastLocation ?? location(index));
         textIndex = null;
         textIndexWaiting = false;
         const finish = () => layout(xpath, false, precise);
@@ -768,8 +942,20 @@
             return { pending: Array.from(waitingImages.values()).some(entry => !entry.done),
                 revision: imageRevision, position: revision === imageRevision ? null : state() };
         },
-        reflow() { return layout(anchor(), false, lastLocation); },
+        reflow() {
+            const index = firstVisibleText();
+            return layout(anchor(index), false, isScrollMode() ? location(index) : lastLocation);
+        },
         turn(delta) {
+            if (isScrollMode()) {
+                const metrics = scrollMetrics();
+                if (delta > 0 && metrics.atEnd) return { boundary: delta };
+                if (delta < 0 && metrics.atStart) return { boundary: delta };
+                const span = Math.max(1, (vertical ? width - pagePadding.left - pagePadding.right : height - pagePadding.top - pagePadding.bottom) * 0.9);
+                scrollToOffset(metrics.offsetPx + delta * span);
+                lastLocation = null;
+                return state();
+            }
             const target = screen + delta;
             if (target < 0 || target >= count) return { boundary: delta };
             show(target); lastLocation = null; return state(true);
@@ -781,6 +967,14 @@
         },
         setVertical(value) {
             return relayout(() => { window.novelWritingMode = value; });
+        },
+        setReadingMode(mode) {
+            const next = mode === 'scroll' ? 'scroll' : 'paged';
+            if (readingMode === next) return state();
+            return relayout(() => {
+                readingMode = next;
+                window.novelReadingMode = next;
+            });
         },
         setTypography(fontSize, lineSpacing) {
             if (window.novelFontSize === fontSize && window.novelLineSpacing === lineSpacing) return state();
@@ -826,12 +1020,20 @@
     });
     document.fonts.addEventListener('loadingdone', refreshSettledTextIndex);
     window.addEventListener('load', refreshSettledTextIndex);
-    window.addEventListener('scroll', () => { textIndex = null; textIndexWaiting = false; }, true);
+    window.addEventListener('scroll', () => {
+        textIndex = null;
+        textIndexWaiting = false;
+        if (isScrollMode()) {
+            lastLocation = null;
+            updateImageMarkers();
+        }
+    }, true);
     window.addEventListener('resize', () => {
         textIndex = null;
         textIndexWaiting = false;
         if (!window.novelReader.ready) return;
-        const xpath = anchor(), precise = lastLocation;
+        const index = firstVisibleText();
+        const xpath = anchor(index), precise = isScrollMode() ? location(index) : lastLocation;
         clearTimeout(resizeTimer);
         resizeTimer = setTimeout(() => layout(xpath, false, precise), 100);
     });

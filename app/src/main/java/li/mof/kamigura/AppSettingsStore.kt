@@ -28,6 +28,7 @@ enum class PageTurnMode {
 
 enum class PageTransition { Off, Slide, Curl }
 enum class NovelWritingStyle { Horizontal, Vertical }
+enum class NovelReadingMode { Paged, Scroll }
 enum class NovelFontSlot { Mincho, Gothic }
 enum class NovelMargins(val dp: Int) { Narrow(12), Normal(20), Wide(32) }
 internal val NovelFontSizeRange = 50..250
@@ -49,7 +50,8 @@ data class NovelSettings(
     val fontSize: Int = 100,
     val lineSpacing: Int = 100,
     val mincho: NovelFont = NovelFont(),
-    val gothic: NovelFont = NovelFont()
+    val gothic: NovelFont = NovelFont(),
+    val readingMode: NovelReadingMode = NovelReadingMode.Paged
 )
 
 private val NovelBackgroundKey = stringPreferencesKey("novel_background")
@@ -120,6 +122,7 @@ class AppSettingsStore(private val context: Context) {
     private val KEY_PREFETCH_TURNS = intPreferencesKey("reader_prefetch_turns")
     private val KEY_LEGACY_UNMETERED_PREFETCH_TURNS = intPreferencesKey("reader_unmetered_prefetch_turns")
     private val KEY_NOVEL_WRITING = stringPreferencesKey("novel_writing_style")
+    private val KEY_NOVEL_READING_MODE = stringPreferencesKey("novel_reading_mode")
     private val KEY_NOVEL_FONT = stringPreferencesKey("novel_default_font")
     private val KEY_NOVEL_MARGINS = stringPreferencesKey("novel_margins")
     private val KEY_NOVEL_FONT_SIZE = intPreferencesKey("novel_font_size")
@@ -141,6 +144,7 @@ class AppSettingsStore(private val context: Context) {
             ), novel = NovelSettings(
                 background = enumValue(prefs[NovelBackgroundKey], PageBackground.Paper),
                 writingStyle = enumValue(prefs[KEY_NOVEL_WRITING], NovelWritingStyle.Horizontal),
+                readingMode = enumValue(prefs[KEY_NOVEL_READING_MODE], NovelReadingMode.Paged),
                 defaultFont = enumValue(prefs[KEY_NOVEL_FONT], NovelFontSlot.Mincho),
                 margins = enumValue(prefs[KEY_NOVEL_MARGINS], NovelMargins.Normal),
                 fontSize = (prefs[KEY_NOVEL_FONT_SIZE] ?: 100).coerceIn(NovelFontSizeRange),
@@ -199,6 +203,10 @@ class AppSettingsStore(private val context: Context) {
 
     suspend fun setNovelWritingStyle(value: NovelWritingStyle) {
         context.settingsDataStore.edit { it[KEY_NOVEL_WRITING] = value.name }
+    }
+
+    suspend fun setNovelReadingMode(value: NovelReadingMode) {
+        context.settingsDataStore.edit { it[KEY_NOVEL_READING_MODE] = value.name }
     }
 
     suspend fun setNovelDefaultFont(value: NovelFontSlot) {

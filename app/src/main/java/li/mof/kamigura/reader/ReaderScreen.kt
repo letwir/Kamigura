@@ -275,7 +275,8 @@ fun ReaderScreen(
         accountKey = requireNotNull(sessionPreferenceKey),
         progress = ProgressDto(libraryId, seriesId, currentVolumeId, currentChapterId, targetPage),
         api = api,
-        offlineSession = session.takeIf { offlineChapter != null }
+        offlineSession = session.takeIf { offlineChapter != null },
+        allowRemoteSync = offlineChapter?.let { !it.record.isNovelEpub || it.record.serverPageMapVerified } ?: true
     )
 
     fun seedProgress(targetPage: Int = page) {
@@ -316,13 +317,13 @@ fun ReaderScreen(
     fun switchChapter(target: ReaderChapterEntry, openAtLastPage: Boolean) {
         if (chapterSwitching || target.chapterId == currentChapterId) return
         val loadedSession = session ?: return
-        val loadedApi = api ?: return
+        val loadedApi = api
         chapterSwitching = true
         showReaderMenu = false
         error = null
         scope.launch {
             try {
-                val local = runCatching {
+                var local = runCatching {
                     offlineRepository.localChapter(loadedSession, target.chapterId)
                 }.onFailure {
                     KamiguraLog.w("Could not load local offline chapter ${target.chapterId}.", it)
@@ -332,14 +333,39 @@ fun ReaderScreen(
                 val loadedEpubImages: List<String>?
                 val loadedNovel: Boolean
                 if (local != null) {
-                    loadedPageCount = local.pages.size
-                    loadedDimensions = local.dimensions
+                    val localNovelBook = local.novelBook?.takeIf { local.record.isNovelEpub }
+                    if (localNovelBook != null && loadedApi != null && !local.record.serverPageMapVerified) {
+                        val serverPages = runCatching { loadedApi.chapterInfo(target.chapterId).pages }
+                            .onFailure {
+                                KamiguraLog.w("Could not verify server page count for chapter ${target.chapterId}.", it)
+                            }
+                            .getOrNull()
+                        if (serverPages != null && serverPages > 0) {
+                            val verified = runCatching {
+                                offlineRepository.verifyNovelPageMap(loadedSession, target.chapterId, serverPages)
+                            }.onFailure {
+                                KamiguraLog.w("Could not verify novel page map for chapter ${target.chapterId}.", it)
+                            }.getOrDefault(false)
+                            if (verified) {
+                                local = local.copy(
+                                    record = local.record.copy(serverPageMapVerified = true),
+                                    novelBook = localNovelBook.copy(serverPageMapVerified = true)
+                                )
+                            }
+                        }
+                    }
+                    loadedPageCount = localNovelBook?.spinePaths?.size ?: local.pages.size
+                    loadedDimensions = if (localNovelBook != null) emptyMap() else local.dimensions
                     loadedEpubImages = null
-                    loadedNovel = false
+                    loadedNovel = localNovelBook != null
                 } else {
-                    val series = readerSeries ?: loadedApi.series(seriesId).also { readerSeries = it }
+                    val onlineApi = loadedApi ?: run {
+                        error = "This chapter is not downloaded for offline reading."
+                        return@launch
+                    }
+                    val series = readerSeries ?: onlineApi.series(seriesId).also { readerSeries = it }
                     val loaded = loadReaderChapterPages(
-                        loadedApi, target.chapterId, series.format, loadedSession.baseUrl
+                        onlineApi, target.chapterId, series.format, loadedSession.baseUrl
                     )
                     val info = loaded.info
                     loadedPageCount = info.pages ?: 0
@@ -429,13 +455,14 @@ fun ReaderScreen(
                 pageDimensions = pageDimensions
             )
         }
-        val local = runCatching {
+        var local = runCatching {
             offlineRepository.localChapter(loadedSession, currentChapterId)
         }.onFailure {
             KamiguraLog.w("Could not load local offline chapter $currentChapterId.", it)
         }.getOrNull()
         offlineChapter = local
         if (local != null) {
+            val localNovelBook = local.novelBook?.takeIf { local.record.isNovelEpub }
             seriesName = local.record.seriesName
             currentVolumeId = local.record.volumeId
             currentChapter = ReaderChapterEntry(
@@ -445,15 +472,46 @@ fun ReaderScreen(
                 chapterName = local.record.issueName,
                 menuIssueLabel = local.record.readerMenuIssueLabel()
             )
-            pages = local.pages.size
-            pageDimensions = local.dimensions
-            page = (restoredPage ?: initialPage?.let { bookmarkLanding(it) } ?: local.record.localPage)
-                .coerceIn(0, (pages - 1).coerceAtLeast(0))
-            openJumpHistory(currentChapterId, page, opening, local.record.markReadPending, novel = false)
-            if (openedPage < 0) openedPage = page
-            if (restoredPage == null && !local.record.progressPending) {
-                seedProgress()
+            val offlineSeriesChapters = runCatching {
+                offlineRepository.observeDownloaded(loadedSession).first()
+                    .filter { it.seriesId == seriesId }
+                    .map { record ->
+                        ReaderChapterEntry(
+                            chapterId = record.chapterId,
+                            volumeId = record.volumeId,
+                            volumeName = null,
+                            chapterName = record.issueName,
+                            finished = record.markReadPending ||
+                                (!record.progressPending && record.pageCount > 0 && record.localPage >= record.pageCount),
+                            menuIssueLabel = record.readerMenuIssueLabel()
+                        )
+                    }
+            }.getOrDefault(emptyList())
+            if (offlineSeriesChapters.isNotEmpty() && chapterSequence.isEmpty()) {
+                chapterSequence = offlineSeriesChapters
             }
+            pages = localNovelBook?.spinePaths?.size ?: local.pages.size
+            pageDimensions = if (localNovelBook != null) emptyMap() else local.dimensions
+            page = (restoredPage ?: initialPage?.let { if (localNovelBook != null) it else bookmarkLanding(it) } ?: local.record.localPage)
+                .coerceIn(0, (pages - 1).coerceAtLeast(0))
+            if (localNovelBook != null && pages > 0) {
+                val localScrollId = if (restoredPage == null && initialPage != null) null else local.record.localBookScrollId
+                openJumpHistory(currentChapterId, page, opening, local.record.markReadPending, novel = true)
+                novelProgress = ProgressDto(
+                    libraryId = libraryId,
+                    seriesId = seriesId,
+                    volumeId = currentVolumeId,
+                    chapterId = currentChapterId,
+                    pageNum = page,
+                    bookScrollId = localScrollId
+                )
+            } else {
+                openJumpHistory(currentChapterId, page, opening, local.record.markReadPending, novel = false)
+                if (restoredPage == null && !local.record.progressPending) {
+                    seedProgress()
+                }
+            }
+            if (openedPage < 0) openedPage = page
             readerReady = pages > 0
             verticalRestoreNonce++
         }
@@ -463,6 +521,29 @@ fun ReaderScreen(
             val (loadedApi, okHttp) = client.buildApi()
             api = loadedApi
             readerImageLoader = client.buildReaderImageLoader(okHttp, loadedSession)
+            val initialLocalNovel = local?.takeIf { it.record.isNovelEpub && it.novelBook != null }
+            if (initialLocalNovel != null && !initialLocalNovel.record.serverPageMapVerified) {
+                val serverPages = runCatching { loadedApi.chapterInfo(currentChapterId).pages }
+                    .onFailure {
+                        KamiguraLog.w("Could not fetch chapter info to verify novel page map for $currentChapterId.", it)
+                    }
+                    .getOrNull()
+                if (serverPages != null && serverPages > 0) {
+                    val verified = runCatching {
+                        offlineRepository.verifyNovelPageMap(loadedSession, currentChapterId, serverPages)
+                    }.onFailure {
+                        KamiguraLog.w("Could not verify novel page map for chapter $currentChapterId.", it)
+                    }.getOrDefault(false)
+                    if (verified) {
+                        val updatedLocal = initialLocalNovel.copy(
+                            record = initialLocalNovel.record.copy(serverPageMapVerified = true),
+                            novelBook = initialLocalNovel.novelBook?.copy(serverPageMapVerified = true)
+                        )
+                        local = updatedLocal
+                        offlineChapter = updatedLocal
+                    }
+                }
+            }
             runCatching { progressWriter.syncPending { offlineRepository.syncPending(loadedSession, loadedApi) } }
                 .onFailure { KamiguraLog.w("Could not sync pending offline progress from Reader.", it) }
             var finishedOnServer = false
@@ -482,7 +563,8 @@ fun ReaderScreen(
                 val loadedVolumes = runCatching { loadedApi.volumes(seriesId) }
                     .onFailure { KamiguraLog.w("Could not load reader chapter sequence for $seriesId.", it) }
                     .getOrDefault(emptyList())
-                chapterSequence = readerChapterSequence(loadedVolumes)
+                val remoteSequence = readerChapterSequence(loadedVolumes)
+                if (remoteSequence.isNotEmpty()) chapterSequence = remoteSequence
                 readerChapterEntry(loadedVolumes, currentChapterId)?.let {
                     currentChapter = it
                     currentVolumeId = it.volumeId
@@ -506,7 +588,8 @@ fun ReaderScreen(
             }
             readingDirection = resolvedDirection
             cachedPreferences?.let { invertMode = it.invertMode }
-            if (local == null) {
+            val currentLocal = local
+            if (currentLocal == null) {
                 val loaded = loadReaderChapterPages(
                     loadedApi, currentChapterId, readerSeries?.format, loadedSession.baseUrl
                 )
@@ -535,29 +618,52 @@ fun ReaderScreen(
                 if (restoredPage == null && loadedNovelProgress == null) {
                     seedProgress()
                 }
-            } else if (restoredPage == null && !local.record.progressPending) {
-                val savedPage = runCatching { loadedApi.getProgress(currentChapterId).pageNum }
-                    .onFailure {
-                        KamiguraLog.w(
-                            "Could not load remote reader progress for chapter $currentChapterId.",
-                            it
-                        )
+            } else if (restoredPage == null && !currentLocal.record.progressPending) {
+                if (currentLocal.record.isNovelEpub && currentLocal.novelBook != null) {
+                    if (currentLocal.record.serverPageMapVerified) {
+                        val remoteProgress = runCatching { loadedApi.getProgress(currentChapterId) }
+                            .onFailure {
+                                KamiguraLog.w(
+                                    "Could not load remote reader progress for novel chapter $currentChapterId.",
+                                    it
+                                )
+                            }
+                            .getOrNull()
+                        if (remoteProgress != null) {
+                            finishedOnServer = pages > 0 && remoteProgress.pageNum >= pages
+                            val resolved = if (initialPage != null) {
+                                remoteProgress.copy(pageNum = initialPage, bookScrollId = null)
+                            } else remoteProgress
+                            val clampedPage = if (pages > 0) resolved.pageNum.coerceIn(0, pages - 1) else 0
+                            page = clampedPage
+                            novelProgress = resolved.copy(pageNum = clampedPage)
+                            openedPage = clampedPage
+                        }
                     }
-                    .getOrNull()
-                val landingPage = initialPage?.let { bookmarkLanding(it) } ?: savedPage
-                if (landingPage != null) {
-                    finishedOnServer = savedPage != null && pages > 0 && savedPage >= pages
-                    page = landingPage.coerceIn(0, pages - 1)
-                    seedProgress()
-                    openedPage = page
-                    if (opening == ReaderJumpOpening.Jump) jumpBack.jumped(ReaderJumpLocation(page))
+                } else {
+                    val savedPage = runCatching { loadedApi.getProgress(currentChapterId).pageNum }
+                        .onFailure {
+                            KamiguraLog.w(
+                                "Could not load remote reader progress for chapter $currentChapterId.",
+                                it
+                            )
+                        }
+                        .getOrNull()
+                    val landingPage = initialPage?.let { bookmarkLanding(it) } ?: savedPage
+                    if (landingPage != null) {
+                        finishedOnServer = savedPage != null && pages > 0 && savedPage >= pages
+                        page = landingPage.coerceIn(0, pages - 1)
+                        seedProgress()
+                        openedPage = page
+                        if (opening == ReaderJumpOpening.Jump) jumpBack.jumped(ReaderJumpLocation(page))
+                    }
                 }
             }
             chapterMetadataJob.join()
             val finished = finishedOnServer || currentChapter.finished
-            if (local == null && loadedNovelProgress == null) {
+            if (currentLocal == null && loadedNovelProgress == null) {
                 openJumpHistory(currentChapterId, page, opening, finished, novel = false)
-            } else if (local?.record?.progressPending == false && opening != ReaderJumpOpening.Restore &&
+            } else if (currentLocal?.record?.progressPending == false && opening != ReaderJumpOpening.Restore &&
                 !hasMoved && page == openedPage && finished
             ) {
                 jumpBack.reset()
@@ -626,9 +732,11 @@ fun ReaderScreen(
         return
     }
 
+    val activeOfflineChapter = offlineChapter
+    val activeOfflineBook = activeOfflineChapter?.novelBook?.takeIf { activeOfflineChapter.record.isNovelEpub }
     novelProgress?.let { progress ->
         key(currentChapterId) { NovelReaderScreen(
-            api = requireNotNull(api), baseUrl = s.baseUrl,
+            api = api, baseUrl = s.baseUrl,
             libraryId = libraryId, seriesId = seriesId, volumeId = currentVolumeId,
             chapterId = currentChapterId, spineCount = pages, seriesName = seriesName,
             initialProgress = progress,
@@ -637,7 +745,11 @@ fun ReaderScreen(
             defaultBackground = settings.reader.novel.background,
             novelSettings = settings.reader.novel,
             usePureColors = settings.reader.common.usePurePageBackgroundColors,
-            offline = offlineChapter != null,
+            offline = activeOfflineChapter != null,
+            offlineBook = activeOfflineBook,
+            offlineSession = s.takeIf { activeOfflineChapter != null },
+            allowRemoteSync = activeOfflineChapter?.record?.serverPageMapVerified ?: true,
+            offlineBookmarksStore = offlineRepository.novelBookmarksStore().takeIf { activeOfflineChapter != null },
             currentChapter = currentChapter, neighbors = readerChapterNeighbors(chapterSequence, currentChapterId),
             initialLastScreen = novelOpenLastScreen, chapterEntered = novelChapterEntered,
             chapterSwitching = chapterSwitching, switchError = error,

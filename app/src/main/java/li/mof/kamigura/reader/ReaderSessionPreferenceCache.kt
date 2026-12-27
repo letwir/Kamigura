@@ -11,6 +11,7 @@ import kotlinx.serialization.json.Json
 import li.mof.kamigura.InvertMode
 import li.mof.kamigura.InvertWhiteThresholdRange
 import li.mof.kamigura.PageBackground
+import li.mof.kamigura.NovelReadingMode
 import li.mof.kamigura.KamiguraLog
 import li.mof.kamigura.KavitaSession
 import li.mof.kamigura.ReaderReadingDirection
@@ -54,6 +55,7 @@ internal object ReaderSessionPreferenceCache {
         val novelWritingStyle: Int? = null,
         val novelFontSize: Int? = null,
         val novelBackground: String? = null,
+        val novelReadingMode: String? = null,
         val invertWhiteThreshold: Float? = null,
         val jumpBack: ReaderJumpBackRecord? = null
     )
@@ -90,8 +92,9 @@ internal object ReaderSessionPreferenceCache {
                     val novel = NovelReaderOverrides(
                         storedEntry.novelWritingStyle?.takeIf { it in 0..1 },
                         storedEntry.novelFontSize?.takeIf { it in 1..1000 },
-                        storedEntry.novelBackground?.let { runCatching { PageBackground.valueOf(it) }.getOrNull() }
-                    ).takeIf { it.writingStyle != null || it.fontSize != null || it.background != null }
+                        storedEntry.novelBackground?.let { runCatching { PageBackground.valueOf(it) }.getOrNull() },
+                        storedEntry.novelReadingMode?.let { runCatching { NovelReadingMode.valueOf(it) }.getOrNull() }
+                    ).takeIf { it.writingStyle != null || it.fontSize != null || it.background != null || it.readingMode != null }
                     if (mode == null && novel == null && storedEntry.jumpBack == null) return@forEach
                     val direction = storedEntry.readingDirection
                         ?.let { runCatching { ReaderReadingDirection.valueOf(it) }.getOrNull() }
@@ -152,6 +155,7 @@ internal object ReaderSessionPreferenceCache {
                     novelWritingStyle = entry.novelOverrides?.writingStyle,
                     novelFontSize = entry.novelOverrides?.fontSize,
                     novelBackground = entry.novelOverrides?.background?.name,
+                    novelReadingMode = entry.novelOverrides?.readingMode?.name,
                     jumpBack = entry.jumpBack
                 )
             }

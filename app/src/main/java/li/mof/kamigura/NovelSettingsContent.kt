@@ -72,6 +72,10 @@ internal fun NovelSettingsContent(settings: NovelSettings, store: AppSettingsSto
     ConnectedChoices(NovelWritingStyle.entries, settings.writingStyle, NovelWritingStyle::name) {
         scope.launch { store.setNovelWritingStyle(it) }
     }
+    Text("Reading mode", style = MaterialTheme.typography.titleMedium)
+    ConnectedChoices(NovelReadingMode.entries, settings.readingMode, NovelReadingMode::name) {
+        scope.launch { store.setNovelReadingMode(it) }
+    }
     Text("Background", style = MaterialTheme.typography.titleMedium)
     ConnectedChoices(PageBackground.entries, settings.background, PageBackground::name) {
         scope.launch { store.setNovelBackground(it) }

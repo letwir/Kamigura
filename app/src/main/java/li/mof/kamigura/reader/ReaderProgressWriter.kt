@@ -27,23 +27,41 @@ internal data class ReaderProgressTarget(
     val accountKey: String,
     val progress: ProgressDto,
     val api: KavitaApi?,
-    val offlineSession: KavitaSession? = null
+    val offlineSession: KavitaSession? = null,
+    val allowRemoteSync: Boolean = true
 )
 
 internal interface ReaderLocalProgress {
+    // Compatibility hook for existing Unit-returning test doubles/callers.
     suspend fun record(session: KavitaSession, progress: ProgressDto, markRead: Boolean)
+    suspend fun recordRevision(session: KavitaSession, progress: ProgressDto, markRead: Boolean): Long {
+        record(session, progress, markRead)
+        return -1L
+    }
     suspend fun reset(session: KavitaSession, chapterId: Int)
     suspend fun synced(session: KavitaSession, progress: ProgressDto, markedRead: Boolean = false, markedUnread: Boolean = false)
+    suspend fun synced(session: KavitaSession, progress: ProgressDto, progressSynced: Boolean,
+                       persistedRevision: Long?, markedRead: Boolean = false, markedUnread: Boolean = false) {
+        if (progressSynced || markedUnread) synced(session, progress, markedRead, markedUnread)
+    }
 }
 
 internal fun OfflineIssueRepository.readerLocalProgress(): ReaderLocalProgress = object : ReaderLocalProgress {
-    override suspend fun record(session: KavitaSession, progress: ProgressDto, markRead: Boolean) =
-        saveLocalProgress(session, progress.chapterId, progress.pageNum, markRead)
+    override suspend fun record(session: KavitaSession, progress: ProgressDto, markRead: Boolean) {
+        recordRevision(session, progress, markRead)
+    }
+    override suspend fun recordRevision(session: KavitaSession, progress: ProgressDto, markRead: Boolean): Long =
+        saveLocalProgress(session, progress.chapterId, progress.pageNum, markRead, progress.bookScrollId)
 
     override suspend fun reset(session: KavitaSession, chapterId: Int) = markLocalUnread(session, chapterId)
 
     override suspend fun synced(session: KavitaSession, progress: ProgressDto, markedRead: Boolean, markedUnread: Boolean) =
         markProgressSynced(session, progress.chapterId, progress.pageNum, markedRead, markedUnread)
+
+    override suspend fun synced(session: KavitaSession, progress: ProgressDto, progressSynced: Boolean,
+                                persistedRevision: Long?, markedRead: Boolean, markedUnread: Boolean) =
+        markProgressSynced(session, progress.chapterId, markedRead = markedRead, markedUnread = markedUnread,
+            progressSynced = progressSynced, persistedRevision = persistedRevision)
 }
 
 private data class ProgressChapter(val account: String, val chapterId: Int)
@@ -78,7 +96,8 @@ internal class ReaderProgressWriter(
 ) {
     private data class Saved(val progress: ProgressDto, val accepted: Long)
     private enum class Action { Save, Close, Complete, Reset }
-    private data class Write(val target: ReaderProgressTarget, val clock: ProgressClock, val revision: Long)
+    private data class Write(val target: ReaderProgressTarget, val clock: ProgressClock, val revision: Long,
+                             var persistedRevision: Long? = null)
     private class Pending(val write: Write, val since: Long) {
         var timer: Job? = null
         var running = false
@@ -110,15 +129,15 @@ internal class ReaderProgressWriter(
         if (incognito) return
         val session = target.offlineSession ?: return
         val mutex = synchronized(guard) { clock(target.chapter).localWrites }
-        mutex.withLock { local?.record(session, target.progress, markRead = false) }
+        mutex.withLock { local?.recordRevision(session, target.progress, markRead = false) }
     }
 
-    suspend fun syncPending(sync: suspend () -> Unit) {
-        if (!incognito) ProgressOrder.mutex.withLock { sync() }
+    suspend fun syncPending(allowRemoteSync: Boolean = true, sync: suspend () -> Unit) {
+        if (!incognito && allowRemoteSync) ProgressOrder.mutex.withLock { sync() }
     }
 
     fun submit(target: ReaderProgressTarget, timerScope: CoroutineScope = scope) {
-        if (incognito || target.api == null) return
+        if (incognito) return
         synchronized(guard) {
             // An unchanged opening must not displace an exit queued by a previous reader.
             if (pending == null && isConfirmed(target.chapter, clock(target.chapter), target.progress)) return
@@ -178,7 +197,7 @@ internal class ReaderProgressWriter(
                     if (write.clock.revision.get() != write.revision) return@launch
                     attempt("save final offline progress", target.progress) {
                         if (action == Action.Reset) local?.reset(session, target.progress.chapterId)
-                        else local?.record(session, target.progress, markRead = action == Action.Complete)
+                        else write.persistedRevision = local?.recordRevision(session, target.progress, markRead = action == Action.Complete)
                     }
                 }
             }
@@ -188,7 +207,16 @@ internal class ReaderProgressWriter(
 
     private suspend fun execute(write: Write, action: Action): Boolean = ProgressOrder.mutex.withLock {
         if (write.clock.revision.get() != write.revision) return@withLock true
-        val (chapterKey, progress, api, session) = write.target
+        val (chapterKey, progress, targetApi, session) = write.target
+        if (session != null && action == Action.Save && write.persistedRevision == null) {
+            write.clock.localWrites.withLock {
+                if (write.clock.revision.get() == write.revision) attempt("persist offline progress", progress) {
+                    write.persistedRevision = local?.recordRevision(session, progress, markRead = false)
+                }
+            }
+        }
+        if (!write.target.allowRemoteSync) return@withLock true
+        val api = targetApi
         val chapter = ProgressChapter(chapterKey, progress.chapterId)
         fun accepted(): Long = write.clock.accepted.incrementAndGet()
         if (action == Action.Reset) {
@@ -198,7 +226,8 @@ internal class ReaderProgressWriter(
                 synchronized(guard) { saved.remove(chapter) }
             }
             if (marked && session != null) attempt("acknowledge offline reset", progress) {
-                local?.synced(session, progress.copy(pageNum = 0, bookScrollId = null), markedUnread = true)
+                local?.synced(session, progress.copy(pageNum = 0, bookScrollId = null),
+                    progressSynced = false, persistedRevision = null, markedUnread = true)
             }
             return@withLock marked
         }
@@ -217,8 +246,11 @@ internal class ReaderProgressWriter(
             accepted()
             synchronized(guard) { saved.remove(chapter) }
         }
-        if (progressSaved && session != null && (action == Action.Complete || !confirmed)) {
-            attempt("acknowledge offline progress", progress) { local?.synced(session, progress, markedRead = markedRead) }
+        if (session != null && (progressSaved || markedRead)) {
+            attempt("acknowledge offline progress", progress) {
+                local?.synced(session, progress, progressSynced = progressSaved,
+                    persistedRevision = write.persistedRevision, markedRead = markedRead)
+            }
         }
         progressSaved
     }

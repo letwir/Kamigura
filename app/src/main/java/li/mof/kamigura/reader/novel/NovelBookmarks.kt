@@ -4,9 +4,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 import li.mof.kamigura.CreatePersonalToCDto
 import li.mof.kamigura.KavitaApi
+import li.mof.kamigura.KavitaSession
 import li.mof.kamigura.PersonalToCDto
+import li.mof.kamigura.download.OfflineNovelBookmarksStore
 import retrofit2.HttpException
 
 internal data class NovelBookmarkContext(val anchor: String, val title: String, val visible: Set<Int>)
@@ -36,22 +40,74 @@ internal fun novelBookmarkTitle(base: String, page: Int, items: List<PersonalToC
 }
 
 internal class NovelBookmarks(
-    private val api: KavitaApi,
+    private val api: KavitaApi?,
     private val chapterId: Int,
     private val volumeId: Int,
     private val seriesId: Int,
     private val libraryId: Int,
-    private val pages: Int
+    private val pages: Int,
+    private val offlineStore: OfflineNovelBookmarksStore? = null,
+    private val offlineSession: KavitaSession? = null,
+    private val allowRemoteSync: Boolean = true,
+    private val syncScope: CoroutineScope? = null
 ) {
     var state by mutableStateOf(NovelBookmarkState())
         private set
 
-    private suspend fun readItems() = api.personalTableOfContents(chapterId)
-        .filter { it.chapterId == chapterId && it.pageNumber in 0 until pages }
+    private val useOfflineStore get() = offlineStore != null && offlineSession != null
+
+    private suspend fun syncOfflineIfAllowed() {
+        val store = offlineStore ?: return
+        val session = offlineSession ?: return
+        val remote = api ?: return
+        if (!allowRemoteSync) return
+        try {
+            store.syncChapter(session, remote, chapterId, serverPageMapVerified = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Fall back to local offline journal when unreachable or remote sync fails.
+        }
+    }
+
+    private suspend fun readItems(): List<PersonalToCDto> {
+        val raw = if (useOfflineStore) {
+            offlineStore!!.list(offlineSession!!, chapterId)
+        } else {
+            val remote = api ?: throw IllegalStateException("Bookmarks require a connection.")
+            remote.personalTableOfContents(chapterId)
+        }
+        return raw.filter { it.chapterId == chapterId && it.pageNumber in 0 until pages }
+    }
+
+    private suspend fun syncAndRefreshOffline() {
+        syncOfflineIfAllowed()
+        try {
+            state = state.copy(items = readItems(), loaded = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Keep already-published local items if post-sync read fails.
+        }
+    }
 
     suspend fun refresh() {
         if (state.busy) return
         state = state.copy(loading = true, error = null, message = null)
+        if (useOfflineStore) {
+            try {
+                state = state.copy(items = readItems(), loaded = true, loading = false)
+            } catch (cancelled: CancellationException) {
+                state = state.copy(loading = false)
+                throw cancelled
+            } catch (error: Exception) {
+                state = state.copy(loading = false, loaded = false,
+                    error = failure("load", error))
+                return
+            }
+            syncAndRefreshOffline()
+            return
+        }
         try {
             state = state.copy(items = readItems(), loaded = true, loading = false)
         } catch (cancelled: CancellationException) {
@@ -81,14 +137,26 @@ internal class NovelBookmarks(
         mutate("remove") { delete(item); "Bookmark removed." }
     }
 
-    private suspend fun delete(item: PersonalToCDto) =
-        api.deletePersonalToC(chapterId, item.pageNumber, item.title)
+    private suspend fun delete(item: PersonalToCDto) {
+        if (useOfflineStore) {
+            offlineStore!!.delete(offlineSession!!, item)
+            return
+        }
+        val remote = api ?: throw IllegalStateException("Bookmarks require a connection.")
+        remote.deletePersonalToC(chapterId, item.pageNumber, item.title)
+    }
 
     private suspend fun create(page: Int, context: NovelBookmarkContext) {
         var title = novelBookmarkTitle(context.title, page, state.items)
+        if (useOfflineStore) {
+            offlineStore!!.create(offlineSession!!, CreatePersonalToCDto(chapterId, volumeId, seriesId, libraryId,
+                page, title, context.anchor))
+            return
+        }
+        val remote = api ?: throw IllegalStateException("Bookmarks require a connection.")
         repeat(3) { attempt ->
             try {
-                api.createPersonalToC(CreatePersonalToCDto(chapterId, volumeId, seriesId, libraryId,
+                remote.createPersonalToC(CreatePersonalToCDto(chapterId, volumeId, seriesId, libraryId,
                     page, title, context.anchor))
                 return
             } catch (error: HttpException) {
@@ -104,6 +172,25 @@ internal class NovelBookmarks(
 
     private suspend fun mutate(action: String, operation: suspend () -> String) {
         state = state.copy(saving = true, error = null, message = null)
+        if (useOfflineStore) {
+            try {
+                val message = operation()
+                state = state.copy(items = readItems(), loaded = true, saving = false, message = message)
+            } catch (cancelled: CancellationException) {
+                state = state.copy(saving = false, loaded = false)
+                throw cancelled
+            } catch (error: Exception) {
+                state = state.copy(saving = false, loaded = false, error = failure(action, error))
+                return
+            }
+            val backgroundScope = syncScope
+            if (backgroundScope != null) {
+                backgroundScope.launch { syncAndRefreshOffline() }
+            } else {
+                syncAndRefreshOffline()
+            }
+            return
+        }
         try {
             val message = operation()
             state = state.copy(message = message)

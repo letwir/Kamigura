@@ -47,7 +47,12 @@ internal data class NovelContentsState(
     val error: String? = null
 )
 
-internal class NovelContents(private val api: KavitaApi, private val chapterId: Int, private val pages: Int) {
+internal class NovelContents(
+    private val pages: Int,
+    private val loader: suspend () -> List<BookChapterItemDto>
+) {
+    constructor(api: KavitaApi, chapterId: Int, pages: Int) : this(pages, { api.bookContents(chapterId) })
+
     var state by mutableStateOf(NovelContentsState())
         private set
 
@@ -55,7 +60,7 @@ internal class NovelContents(private val api: KavitaApi, private val chapterId: 
         if (state.loading) return
         state = state.copy(loading = true, error = null)
         try {
-            state = NovelContentsState(flattenNovelContents(api.bookContents(chapterId), pages), loaded = true)
+            state = NovelContentsState(flattenNovelContents(loader(), pages), loaded = true)
         } catch (cancelled: CancellationException) {
             state = state.copy(loading = false)
             throw cancelled

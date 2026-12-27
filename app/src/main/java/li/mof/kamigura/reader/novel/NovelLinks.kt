@@ -5,6 +5,9 @@ import java.util.Locale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 
+internal const val KamiguraPageAttribute = "data-kamigura-page"
+internal const val KamiguraPartAttribute = "data-kamigura-part"
+
 internal data class NovelLinkRegion(val bounds: Rect, val page: String?, val part: String?, val href: String?, val note: Boolean)
 
 internal fun novelLinkAt(regions: List<NovelLinkRegion>, x: Float, y: Float, width: Int, height: Int,
@@ -13,6 +16,14 @@ internal fun novelLinkAt(regions: List<NovelLinkRegion>, x: Float, y: Float, wid
     val point = Offset(x / width, y / height)
     val region = regions.firstOrNull { it.bounds.contains(point) } ?: return NovelLink.None
     return novelLink(region.page, region.part, region.href, region.note, currentPage, pageCount)
+}
+
+internal fun novelLinkFromAttributes(attributes: Map<String, String?>, currentPage: Int, pageCount: Int): NovelLink {
+    val kamiguraPage = attributes[KamiguraPageAttribute]
+    val page = kamiguraPage ?: attributes["kavita-page"]
+    val part = if (kamiguraPage != null) attributes[KamiguraPartAttribute]
+        else attributes["kavita-part"] ?: attributes[KamiguraPartAttribute]
+    return novelLink(page, part, attributes["href"], attributes.containsKey("kavita-note-ref"), currentPage, pageCount)
 }
 
 internal sealed interface NovelLink {
@@ -31,8 +42,9 @@ internal fun novelLink(page: String?, part: String?, href: String?, note: Boolea
             NovelLink.Internal(target, novelContentsAnchor(part.orEmpty())) else NovelLink.Ignored
     }
     if (href?.startsWith("#") == true) {
-        val id = part ?: (runCatching { URI(href).fragment }.getOrNull() ?: return NovelLink.Ignored)
-        return NovelLink.Internal(currentPage, novelContentsAnchor(id.orEmpty()))
+        val id = part?.takeIf { it.isNotEmpty() }
+            ?: (runCatching { URI(href).fragment }.getOrNull() ?: return NovelLink.Ignored)
+        return NovelLink.Internal(currentPage, novelContentsAnchor(id))
     }
     // Never hand an EPUB-provided arbitrary scheme to another Android application.
     val uri = runCatching { URI(href.orEmpty()) }.getOrNull()

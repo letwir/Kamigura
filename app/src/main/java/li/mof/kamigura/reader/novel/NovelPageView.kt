@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.view.MotionEvent
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -13,36 +14,139 @@ import android.webkit.WebViewClient
 import androidx.compose.ui.geometry.Rect
 import androidx.core.view.ViewCompat
 import li.mof.kamigura.NovelMargins
+import li.mof.kamigura.NovelReadingMode
+import li.mof.kamigura.PersonalToCDto
+import li.mof.kamigura.download.EpubImagePixelBudget
+import li.mof.kamigura.download.OfflineNovelResourceProvider
 import li.mof.kamigura.normalizeKavitaBaseUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
 import org.json.JSONArray
-import li.mof.kamigura.PersonalToCDto
 import java.io.ByteArrayInputStream
 import java.util.UUID
+import java.util.concurrent.CancellationException
 
-internal data class NovelPosition(val screen: Int, val count: Int, val vertical: Boolean, val anchor: String,
-    val location: String? = null, val links: List<NovelLinkRegion> = emptyList(),
-    val viewportWidthPx: Int = 0, val viewportHeightPx: Int = 0)
+internal const val NovelOfflineOrigin = "https://kamigura.invalid"
+internal const val NovelOfflinePathPrefix = "/offline-epub/"
+
+private val OfflineAllowedMimeTypes = setOf(
+    "text/css",
+    "image/jpeg",
+    "image/png",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "image/svg+xml",
+    "font/ttf",
+    "font/otf",
+    "font/woff",
+    "font/woff2",
+    "application/vnd.ms-opentype"
+)
+
+private const val OfflineSvgCsp =
+    "default-src 'none'; style-src 'unsafe-inline'; img-src https://kamigura.invalid; sandbox"
+
+internal data class NovelPosition(
+    val screen: Int,
+    val count: Int,
+    val vertical: Boolean,
+    val anchor: String,
+    val location: String? = null,
+    val links: List<NovelLinkRegion> = emptyList(),
+    val viewportWidthPx: Int = 0,
+    val viewportHeightPx: Int = 0,
+    val readingMode: NovelReadingMode = NovelReadingMode.Paged,
+    val scrollAtStart: Boolean = true,
+    val scrollAtEnd: Boolean = true,
+    val scrollOffsetPx: Float = 0f,
+    val scrollMaxPx: Float = 0f,
+    val stateSeq: Long = 0L
+)
 
 internal fun novelResourceAllowed(url: String, baseUrl: String, chapterId: Int): Boolean {
-    val base = normalizeKavitaBaseUrl(baseUrl).toHttpUrl()
+    val base = runCatching { normalizeKavitaBaseUrl(baseUrl).toHttpUrl() }.getOrNull() ?: return false
     val resource = runCatching { url.toHttpUrl() }.getOrNull() ?: return false
     return resource.scheme == base.scheme && resource.host == base.host && resource.port == base.port &&
         resource.username.isEmpty() && resource.password.isEmpty() &&
         resource.encodedPath.equals(base.encodedPath.trimEnd('/') + "/api/Book/$chapterId/book-resources", true)
 }
 
+internal fun offlineNovelResourceUrl(sessionToken: String, entryPath: String): String {
+    require(sessionToken.isNotBlank() && '/' !in sessionToken && '\\' !in sessionToken)
+    val builder = "$NovelOfflineOrigin/".toHttpUrl().newBuilder()
+        .addPathSegment("offline-epub")
+        .addPathSegment(sessionToken)
+    for (segment in entryPath.split('/')) {
+        if (segment.isNotEmpty()) builder.addPathSegment(segment)
+    }
+    return builder.build().toString()
+}
+
+internal fun offlineNovelEntryPath(rawUrl: String, sessionToken: String): String? {
+    if (sessionToken.isBlank()) return null
+    val prefix = "$NovelOfflineOrigin$NovelOfflinePathPrefix$sessionToken/"
+    if (!rawUrl.startsWith(prefix)) return null
+    val rawSuffix = rawUrl.removePrefix(prefix)
+    if (rawSuffix.isEmpty() || rawSuffix.split('/').any { seg ->
+            val decoded = runCatching { java.net.URLDecoder.decode(seg.replace("+", "%2B"), "UTF-8") }.getOrNull()
+            decoded == null || decoded.isEmpty() || decoded == "." || decoded == ".." ||
+                '/' in decoded || '\\' in decoded || '\u0000' in decoded
+        }) return null
+    val parsed = runCatching { rawUrl.toHttpUrl() }.getOrNull() ?: return null
+    if (parsed.scheme != "https" || parsed.host != "kamigura.invalid" || parsed.port != 443 ||
+        parsed.username.isNotEmpty() || parsed.password.isNotEmpty() ||
+        parsed.query != null || parsed.fragment != null) return null
+    val encoded = parsed.encodedPath
+    if (!encoded.startsWith("$NovelOfflinePathPrefix$sessionToken/") ||
+        encoded.contains("%2f", ignoreCase = true) ||
+        encoded.contains("%5c", ignoreCase = true) ||
+        encoded.contains("%00", ignoreCase = true)) return null
+    val segments = parsed.pathSegments
+    if (segments.size < 3 || segments[0] != "offline-epub" || segments[1] != sessionToken) return null
+    val entrySegments = segments.drop(2)
+    if (entrySegments.any { it.isEmpty() || it == "." || it == ".." || '/' in it || '\\' in it || '\u0000' in it }) {
+        return null
+    }
+    return entrySegments.joinToString("/")
+}
+
+internal fun offlineNovelResourceAllowed(url: String, sessionToken: String): Boolean =
+    offlineNovelEntryPath(url, sessionToken) != null
+
+private fun forbiddenResponse(): WebResourceResponse = WebResourceResponse(
+    "text/plain",
+    "UTF-8",
+    403,
+    "Forbidden",
+    mapOf(
+        "X-Content-Type-Options" to "nosniff",
+        "Cache-Control" to "no-store"
+    ),
+    ByteArrayInputStream(ByteArray(0))
+)
+
 internal fun novelDocument(fragment: String, baseUrl: String, script: String, anchor: String?, last: Boolean,
     vertical: Boolean? = null, documentId: String = "", location: String? = null,
     preferences: NovelReaderPreferences = NovelReaderPreferences(), cutout: NovelPageInsets = NovelPageInsets(),
-    imageSizes: String = "{}"): String {
+    imageSizes: String = "{}", offline: Boolean = false, offlineCss: String = ""): String {
     val nonce = UUID.randomUUID().toString()
-    val base = normalizeKavitaBaseUrl(baseUrl).toHttpUrl()
-    val origin = base.newBuilder().encodedPath("/").query(null).fragment(null).build().toString().trimEnd('/')
-    val csp = "default-src 'none'; style-src 'unsafe-inline' $origin; img-src $origin data:; " +
-        "font-src $origin $NovelFontOrigin; script-src 'nonce-$nonce'; base-uri 'none'; form-action 'none'"
+    val csp = if (offline) {
+        "default-src 'none'; style-src 'unsafe-inline' https://kamigura.invalid; " +
+            "img-src https://kamigura.invalid; font-src https://kamigura.invalid; " +
+            "script-src 'nonce-$nonce'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'"
+    } else {
+        val base = normalizeKavitaBaseUrl(baseUrl).toHttpUrl()
+        val origin = base.newBuilder().encodedPath("/").query(null).fragment(null).build().toString().trimEnd('/')
+        "default-src 'none'; style-src 'unsafe-inline' $origin; img-src $origin data:; " +
+            "font-src $origin $NovelFontOrigin; script-src 'nonce-$nonce'; base-uri 'none'; form-action 'none'"
+    }
     val colors = novelReaderColors(preferences.background, preferences.usePureColors)
+    val offlineStyleBlock = if (offline && offlineCss.isNotBlank()) {
+        val safeCss = offlineCss.replace("<", "")
+        "<style id=\"novel-offline-css\">$safeCss</style>"
+    } else ""
+    val modeName = if (preferences.isScrollMode) "scroll" else "paged"
     return """<!doctype html><html><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
         <meta http-equiv="Content-Security-Policy" content="$csp">
@@ -66,8 +170,8 @@ internal fun novelDocument(fragment: String, baseUrl: String, script: String, an
             -webkit-text-stroke-color:var(--novel-text-color) !important;
             background-color:transparent !important; text-shadow:none !important;
         }
-        </style></head><body><div id="novel-viewport"><div class="book-content">$fragment</div></div>
-        <script nonce="$nonce">window.novelInitialAnchor=${JSONObject.quote(anchor.orEmpty())};window.novelOpenLast=$last;window.novelWritingMode=$vertical;window.novelFonts=${novelFontsJson(preferences.fonts)};window.novelDocumentId=${JSONObject.quote(documentId)};window.novelInitialLocation=${JSONObject.quote(location.orEmpty())};window.novelMargin=${preferences.margin};window.novelCutout=${cutout.json()};window.novelLineSpacing=${preferences.lineSpacing};window.novelFontSize=${preferences.fontSize};window.novelColors={background:'${colors.backgroundCss}',text:'${colors.textCss}'};
+        </style>$offlineStyleBlock</head><body><div id="novel-viewport"><div class="book-content">$fragment</div></div>
+        <script nonce="$nonce">window.novelInitialAnchor=${JSONObject.quote(anchor.orEmpty()).replace("<", "\\u003c")};window.novelOpenLast=$last;window.novelWritingMode=$vertical;window.novelReadingMode=${JSONObject.quote(modeName)};window.novelFonts=${novelFontsJson(preferences.fonts)};window.novelDocumentId=${JSONObject.quote(documentId).replace("<", "\\u003c")};window.novelInitialLocation=${JSONObject.quote(location.orEmpty()).replace("<", "\\u003c")};window.novelMargin=${preferences.margin};window.novelCutout=${cutout.json()};window.novelLineSpacing=${preferences.lineSpacing};window.novelFontSize=${preferences.fontSize};window.novelColors={background:'${colors.backgroundCss}',text:'${colors.textCss}'};
         window.novelImageSizes=${imageSizes.replace("<", "\\u003c")};
         $script</script></body></html>""".trimIndent()
 }
@@ -76,17 +180,37 @@ internal fun novelDocument(fragment: String, baseUrl: String, script: String, an
 @SuppressLint("SetJavaScriptEnabled")
 internal class NovelPageView(context: Context) : WebView(context) {
     var onPosition: (NovelPosition) -> Unit = {}
+    var onUserScrollPosition: (NovelPosition) -> Unit = {}
+    var onRootScrollChanged: ((scrollX: Int, scrollY: Int, oldX: Int, oldY: Int) -> Unit)? = null
+    var scrollTouchDelegate: ((MotionEvent) -> Boolean)? = null
     var onFailure: (String) -> Unit = {}
-    private var generation = 0
+    @Volatile private var generation = 0
     private var reportedGeneration = 0
+    private var lastAcceptedSeq = 0L
     private var illustrationQuery = 0
-    private var disposed = false
+    @Volatile private var disposed = false
+    @Volatile private var activeOfflineToken: String? = null
+    private var readingMode = NovelReadingMode.Paged
+    private var userScrollPending = false
+    private var pendingScrollSettle: Runnable? = null
     private var colors = novelReaderColors(li.mof.kamigura.PageBackground.Paper, false)
     private val fonts = NovelFontStore(context)
     @Volatile private var allowedFonts = emptySet<String>()
     private var margin = NovelMargins.Normal.dp
     private var cutoutPixels = NovelPageInsets()
     private var pendingReflow: Runnable? = null
+
+    val activeOfflineSessionToken: String? get() = activeOfflineToken
+    val currentGeneration: Int get() = generation
+
+    fun isOfflineResourceAllowed(url: String): Boolean =
+        activeOfflineToken?.let { offlineNovelResourceAllowed(url, it) } == true
+
+    fun notifyUserScrollGesture() {
+        if (!disposed && readingMode == NovelReadingMode.Scroll) {
+            userScrollPending = true
+        }
+    }
 
     init {
         settings.javaScriptEnabled = true
@@ -116,6 +240,44 @@ internal class NovelPageView(context: Context) : WebView(context) {
         ViewCompat.requestApplyInsets(this)
     }
 
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val delegate = scrollTouchDelegate
+        if (delegate != null && readingMode == NovelReadingMode.Scroll) {
+            if (delegate(event)) return true
+        } else if (readingMode == NovelReadingMode.Scroll && event.actionMasked == MotionEvent.ACTION_MOVE) {
+            userScrollPending = true
+        }
+        return super.onTouchEvent(event)
+    }
+
+    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+        super.onScrollChanged(l, t, oldl, oldt)
+        onRootScrollChanged?.invoke(l, t, oldl, oldt)
+        if (disposed || readingMode != NovelReadingMode.Scroll || !userScrollPending) return
+        if (l == oldl && t == oldt) return
+        scheduleUserScrollSettle(generation)
+    }
+
+    private fun clearUserScrollTracking() {
+        userScrollPending = false
+        pendingScrollSettle?.let(::removeCallbacks)
+        pendingScrollSettle = null
+    }
+
+    private fun scheduleUserScrollSettle(token: Int) {
+        pendingScrollSettle?.let(::removeCallbacks)
+        pendingScrollSettle = Runnable {
+            if (disposed || token != generation || readingMode != NovelReadingMode.Scroll || !userScrollPending) return@Runnable
+            userScrollPending = false
+            evaluateJavascript("window.novelDocumentId === '$token' && window.novelReader && window.novelReader.ready ? window.novelReader.state() : null") { value ->
+                if (disposed || token != generation || !value.startsWith("{")) return@evaluateJavascript
+                report(value, expectedToken = token, userInitiated = true)
+            }
+        }
+        postDelayed(pendingScrollSettle!!, 150)
+    }
+
     private fun cutoutCss(): NovelPageInsets {
         val origin = IntArray(2); val window = IntArray(2)
         getLocationOnScreen(origin); rootView.getLocationOnScreen(window)
@@ -136,6 +298,7 @@ internal class NovelPageView(context: Context) : WebView(context) {
     fun setMargins(value: NovelMargins) {
         if (margin == value.dp) return
         margin = value.dp
+        clearUserScrollTracking()
         scheduleReflow()
     }
 
@@ -146,7 +309,7 @@ internal class NovelPageView(context: Context) : WebView(context) {
             "(Math.abs(innerWidth - $widthPx / devicePixelRatio) <= 1 && Math.abs(innerHeight - $heightPx / devicePixelRatio) <= 1 ? " +
             "${pageLayoutScript()} : 'resize-pending') : null") { value ->
             if (disposed || token != generation) return@evaluateJavascript
-            if (value.startsWith("{")) report(value)
+            if (value.startsWith("{")) report(value, expectedToken = token)
             else if (value == "\"resize-pending\"" && attempt < 20) {
                 postDelayed({ reflowAfterResize(token, widthPx, heightPx, attempt + 1) }, 100)
             }
@@ -155,29 +318,70 @@ internal class NovelPageView(context: Context) : WebView(context) {
 
     fun open(fragment: String, baseUrl: String, chapterId: Int, anchor: String?, last: Boolean, vertical: Boolean? = null,
         location: String? = null, preferences: NovelReaderPreferences = NovelReaderPreferences(),
-        illustrations: NovelIllustrationCache? = null, spine: Int = 0) {
+        illustrations: NovelIllustrationCache? = null, spine: Int = 0,
+        offlineProvider: OfflineNovelResourceProvider? = null, offlineCss: String = "",
+        offlineSessionToken: String? = null) {
         setColors(novelReaderColors(preferences.background, preferences.usePureColors))
         margin = preferences.margin
+        readingMode = preferences.readingMode
+        clearUserScrollTracking()
         val token = ++generation
-        val imageSizes = { illustrations?.imagesJson(spine) ?: "{}" }
+        lastAcceptedSeq = 0L
+        val sessionToken = if (offlineProvider != null) {
+            offlineSessionToken?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        } else null
+        activeOfflineToken = sessionToken
+        if (sessionToken != null) illustrations?.setOfflineToken(sessionToken)
+        val sectionPixels = if (offlineProvider != null) EpubImagePixelBudget() else null
+        val imageSizes = { if (offlineProvider != null) "{}" else illustrations?.imagesJson(spine) ?: "{}" }
         allowedFonts = novelFontIds(preferences.fonts)
+        val documentBaseUrl = if (sessionToken != null) {
+            "$NovelOfflineOrigin$NovelOfflinePathPrefix$sessionToken/"
+        } else {
+            normalizeKavitaBaseUrl(baseUrl) + "/"
+        }
         webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                fonts.response(request.url.toString(), allowedFonts)?.let { return it }
                 val url = request.url.toString()
+                if (request.isForMainFrame) {
+                    return if (url == documentBaseUrl || url.startsWith("data:", ignoreCase = true) || url == "about:blank") null
+                    else forbiddenResponse()
+                }
+                fonts.response(url, allowedFonts)?.let { return it }
+                if (offlineProvider != null && sessionToken != null && sectionPixels != null) {
+                    if (!request.method.equals("GET", ignoreCase = true)) return forbiddenResponse()
+                    if (disposed || token != generation || activeOfflineToken != sessionToken) return forbiddenResponse()
+                    val entryPath = offlineNovelEntryPath(url, sessionToken) ?: return forbiddenResponse()
+                    val resource = runCatching {
+                        offlineProvider.resource(entryPath, sectionPixels) {
+                            if (disposed || token != generation) throw CancellationException()
+                        }
+                    }.getOrNull() ?: return forbiddenResponse()
+                    if (resource.mimeType !in OfflineAllowedMimeTypes) return forbiddenResponse()
+                    val headers = mutableMapOf(
+                        "X-Content-Type-Options" to "nosniff",
+                        "Cache-Control" to "no-store"
+                    )
+                    if (resource.mimeType == "image/svg+xml") {
+                        headers["Content-Security-Policy"] = OfflineSvgCsp
+                    }
+                    val encoding = if (resource.mimeType == "text/css" || resource.mimeType == "image/svg+xml") "UTF-8" else null
+                    return WebResourceResponse(resource.mimeType, encoding, 200, "OK", headers, ByteArrayInputStream(resource.bytes))
+                }
                 if (novelResourceAllowed(url, baseUrl, chapterId)) {
                     return if (request.method == "GET") illustrations?.response(spine, url) else null
                 }
-                return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                return forbiddenResponse()
             }
             // A committed document can lay out while its subresources are still loading.
             override fun onPageCommitVisible(view: WebView, url: String) { awaitLayout(token, imageSizes) }
             override fun onPageFinished(view: WebView, url: String) { awaitLayout(token, imageSizes) }
         }
         val script = context.assets.open("novel-reader.js").bufferedReader().use { it.readText() }
-        loadDataWithBaseURL(normalizeKavitaBaseUrl(baseUrl) + "/", novelDocument(fragment, baseUrl, script, anchor, last,
-            vertical, token.toString(), location, preferences, cutoutCss(), imageSizes()),
+        loadDataWithBaseURL(documentBaseUrl, novelDocument(fragment, baseUrl, script, anchor, last,
+            vertical, token.toString(), location, preferences, cutoutCss(), imageSizes(),
+            offline = offlineProvider != null, offlineCss = offlineCss),
             "text/html", "UTF-8", null)
     }
 
@@ -209,7 +413,7 @@ internal class NovelPageView(context: Context) : WebView(context) {
                 if (ready) {
                     reportedGeneration = token
                     setColors(colors)
-                    report(value)
+                    report(value, expectedToken = token)
                     watchIllustrations(token, 0, imageSizes)
                 }
             }
@@ -222,39 +426,63 @@ internal class NovelPageView(context: Context) : WebView(context) {
         evaluateJavascript("window.novelDocumentId === '$token' ? window.novelReader.imageUpdate(${imageSizes()}, $revision) : null") { value ->
             if (disposed || token != generation || !value.startsWith("{")) return@evaluateJavascript
             val update = JSONObject(value)
-            update.optJSONObject("position")?.let { report(it.toString()) }
+            update.optJSONObject("position")?.let { report(it.toString(), expectedToken = token) }
             if (update.optBoolean("pending")) {
                 postDelayed({ watchIllustrations(token, update.getInt("revision"), imageSizes) }, 150)
             }
         }
     }
 
-    private fun report(value: String, onLanded: (NovelPosition) -> Unit = {}) {
+    private fun report(value: String, expectedToken: Int = generation, userInitiated: Boolean = false,
+                       onLanded: (NovelPosition) -> Unit = {}) {
+        if (disposed || expectedToken != generation) return
         runCatching {
             val json = JSONObject(value)
+            val docId = json.optString("documentId")
+            if (docId.isNotEmpty() && docId != expectedToken.toString()) return
+            val seq = json.optLong("stateSeq", 0L)
+            if (seq > 0L) {
+                if (seq <= lastAcceptedSeq) return
+                lastAcceptedSeq = seq
+            }
             json.toNovelPosition(width, height)
-        }.onSuccess { position -> onPosition(position); onLanded(position) }
-            .onFailure { onFailure("Could not read the EPUB position.") }
+        }.onSuccess { position ->
+            onPosition(position)
+            if (userInitiated) onUserScrollPosition(position)
+            onLanded(position)
+        }.onFailure { onFailure("Could not read the EPUB position.") }
     }
 
     fun turn(delta: Int, onLanded: (NovelPosition) -> Unit = {}, onBoundary: (Int) -> Unit) {
         val token = generation
+        clearUserScrollTracking()
         evaluateJavascript("window.novelReader.turn($delta)") { value ->
             if (disposed || token != generation) return@evaluateJavascript
             val result = runCatching { JSONObject(value) }.getOrNull() ?: return@evaluateJavascript
-            if (result.has("boundary")) onBoundary(result.getInt("boundary")) else report(value, onLanded)
+            if (result.has("boundary")) onBoundary(result.getInt("boundary")) else report(value, expectedToken = token, onLanded = onLanded)
         }
     }
 
     private fun evaluateAndReport(script: String, onLanded: (NovelPosition) -> Unit = {}) {
         val token = generation
+        clearUserScrollTracking()
         evaluateJavascript(script) { value ->
-            if (!disposed && token == generation) report(value, onLanded)
+            if (!disposed && token == generation) report(value, expectedToken = token, onLanded = onLanded)
         }
     }
 
     fun setVertical(vertical: Boolean) {
         evaluateAndReport("window.novelReader.setVertical($vertical)")
+    }
+
+    fun setReadingMode(mode: NovelReadingMode) {
+        readingMode = mode
+        clearUserScrollTracking()
+        val token = generation
+        val jsMode = if (mode == NovelReadingMode.Scroll) "scroll" else "paged"
+        evaluateJavascript("window.novelDocumentId === '$token' && window.novelReader && window.novelReader.ready ? window.novelReader.setReadingMode('$jsMode') : null") { value ->
+            if (!disposed && token == generation && value.startsWith("{")) report(value, expectedToken = token)
+        }
     }
 
     fun setTypography(fontSize: Int, lineSpacing: Int) {
@@ -263,6 +491,7 @@ internal class NovelPageView(context: Context) : WebView(context) {
 
     fun setFonts(settings: li.mof.kamigura.NovelSettings) {
         val token = generation
+        clearUserScrollTracking()
         allowedFonts = novelFontIds(settings)
         evaluateJavascript("window.novelFontUpdate = null; window.novelReader.setFonts(${novelFontsJson(settings)})" +
             ".then(value => window.novelFontUpdate = value).catch(() => window.novelFontUpdate = {error:true})", null)
@@ -273,7 +502,7 @@ internal class NovelPageView(context: Context) : WebView(context) {
             onValue = { value ->
                 when {
                     value.contains("\"error\"") -> { onFailure("Could not load the novel font."); true }
-                    value.startsWith("{") -> { report(value); true }
+                    value.startsWith("{") -> { report(value, expectedToken = token); true }
                     else -> false
                 }
             },
@@ -288,7 +517,13 @@ internal class NovelPageView(context: Context) : WebView(context) {
         evaluateJavascript("window.novelReader && window.novelReader.setColors('${value.backgroundCss}','${value.textCss}')", null)
     }
 
-    fun beginSectionLoad() { generation++; stopLoading() }
+    fun beginSectionLoad() {
+        generation++
+        lastAcceptedSeq = 0L
+        activeOfflineToken = null
+        clearUserScrollTracking()
+        stopLoading()
+    }
 
     fun captureFrame(): Bitmap? {
         if (disposed || width <= 0 || height <= 0) return null
@@ -313,13 +548,14 @@ internal class NovelPageView(context: Context) : WebView(context) {
 
     fun jumpToBookmark(anchor: String?, callback: (String?) -> Unit) {
         val token = generation
+        clearUserScrollTracking()
         evaluateJavascript("window.novelReader.jump(${JSONObject.quote(anchor.orEmpty())})") { value ->
             if (disposed || token != generation) { callback("The EPUB section changed."); return@evaluateJavascript }
             val result = runCatching { JSONObject(value) }.getOrNull()
             when {
                 result == null -> callback("Could not open this reading position.")
                 result.has("error") -> callback(result.getString("error"))
-                else -> { report(value); callback(null) }
+                else -> { report(value, expectedToken = token); callback(null) }
             }
         }
     }
@@ -348,6 +584,8 @@ internal class NovelPageView(context: Context) : WebView(context) {
             if (disposed || token != generation) { callback(null); return@evaluateJavascript }
             val position = runCatching {
                 val json = JSONObject(value)
+                val docId = json.optString("documentId")
+                if (docId.isNotEmpty() && docId != token.toString()) return@runCatching null
                 json.toNovelPosition(width, height)
             }.getOrNull()
             callback(position)
@@ -382,7 +620,15 @@ internal class NovelPageView(context: Context) : WebView(context) {
         }
     }
 
-    fun dispose() { disposed = true; generation++; pendingReflow?.let(::removeCallbacks); stopLoading(); destroy() }
+    fun dispose() {
+        disposed = true
+        generation++
+        activeOfflineToken = null
+        clearUserScrollTracking()
+        pendingReflow?.let(::removeCallbacks)
+        stopLoading()
+        destroy()
+    }
 }
 
 private fun NovelPageInsets.json() = JSONObject().put("left", left).put("top", top)
@@ -400,13 +646,44 @@ private fun JSONObject.toNovelPosition(width: Int, height: Int): NovelPosition {
     val links = (0 until (items?.length() ?: 0)).mapNotNull { index -> runCatching {
         val link = items!!.getJSONObject(index)
         val bounds = link.normalizedRect() ?: return@runCatching null
+        val kamiguraPage = link.optString(KamiguraPageAttribute).takeUnless { !link.has(KamiguraPageAttribute) || link.isNull(KamiguraPageAttribute) }
+        val page = kamiguraPage ?: link.optString("page").takeUnless { !link.has("page") || link.isNull("page") }
+        val part = if (kamiguraPage != null) {
+            link.optString(KamiguraPartAttribute).takeUnless { !link.has(KamiguraPartAttribute) || link.isNull(KamiguraPartAttribute) }
+                ?: link.optString("part").takeUnless { !link.has("part") || link.isNull("part") }
+        } else {
+            link.optString("part").takeUnless { !link.has("part") || link.isNull("part") }
+                ?: link.optString(KamiguraPartAttribute).takeUnless { !link.has(KamiguraPartAttribute) || link.isNull(KamiguraPartAttribute) }
+        }
         NovelLinkRegion(bounds,
-            link.optString("page").takeUnless { link.isNull("page") },
-            link.optString("part").takeUnless { link.isNull("part") },
-            link.optString("href").takeUnless { link.isNull("href") }, link.optBoolean("note"))
+            page,
+            part,
+            link.optString("href").takeUnless { !link.has("href") || link.isNull("href") }, link.optBoolean("note"))
     }.getOrNull() }
-    return NovelPosition(getInt("screen"), getInt("count"), getBoolean("vertical"), getString("anchor"),
-        optString("location").takeIf { it.isNotBlank() && it != "null" }, links, width, height)
+    val screen = getInt("screen")
+    val count = getInt("count")
+    val mode = if (optString("readingMode") == "scroll") NovelReadingMode.Scroll else NovelReadingMode.Paged
+    val scrollAtStart = optBoolean("scrollAtStart", screen <= 0)
+    val scrollAtEnd = optBoolean("scrollAtEnd", screen >= count - 1)
+    val scrollOffsetPx = optDouble("scrollOffsetPx", 0.0).toFloat().takeIf { it.isFinite() } ?: 0f
+    val scrollMaxPx = optDouble("scrollMaxPx", 0.0).toFloat().takeIf { it.isFinite() } ?: 0f
+    val stateSeq = optLong("stateSeq", 0L)
+    return NovelPosition(
+        screen = screen,
+        count = count,
+        vertical = getBoolean("vertical"),
+        anchor = getString("anchor"),
+        location = optString("location").takeIf { it.isNotBlank() && it != "null" },
+        links = links,
+        viewportWidthPx = width,
+        viewportHeightPx = height,
+        readingMode = mode,
+        scrollAtStart = scrollAtStart,
+        scrollAtEnd = scrollAtEnd,
+        scrollOffsetPx = scrollOffsetPx,
+        scrollMaxPx = scrollMaxPx,
+        stateSeq = stateSeq
+    )
 }
 
 private fun JSONArray.toNovelIllustrations(): List<NovelIllustration> = (0 until length()).mapNotNull { index -> runCatching {

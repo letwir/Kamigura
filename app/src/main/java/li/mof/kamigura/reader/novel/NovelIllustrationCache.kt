@@ -1,20 +1,30 @@
 package li.mof.kamigura.reader.novel
 
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.webkit.WebResourceResponse
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import li.mof.kamigura.download.EpubImagePixelBudget
+import li.mof.kamigura.download.OfflineNovelResource
+import li.mof.kamigura.download.OfflineNovelResourceProvider
 import li.mof.kamigura.normalizeKavitaBaseUrl
 import li.mof.kamigura.reader.internal.parseEpubImagePage
 import okhttp3.Call
@@ -39,16 +49,19 @@ private val resourceClient = OkHttpClient.Builder().followRedirects(false).follo
 
 internal class NovelIllustrationCache(
     parent: CoroutineScope,
-    baseUrl: String,
-    private val chapterId: Int,
-    private val client: Call.Factory = resourceClient
+    baseUrl: String = "",
+    private val chapterId: Int = 0,
+    private val client: Call.Factory = resourceClient,
+    private val offlineProvider: OfflineNovelResourceProvider? = null,
+    offlineToken: String? = null
 ) {
     private data class Image(val mime: String, val bytes: ByteArray)
     private data class Size(val width: Int, val height: Int)
 
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
-    private val baseUrl = normalizeKavitaBaseUrl(baseUrl)
-    private val base = "${this.baseUrl}/".toHttpUrl()
+    private val baseUrl = baseUrl.takeIf { it.isNotBlank() }?.let(::normalizeKavitaBaseUrl)
+    private val base = this.baseUrl?.let { "$it/".toHttpUrl() }
+    @Volatile private var currentOfflineToken: String? = offlineToken
     private val lock = Any()
     private val slots = Semaphore(2)
     private var window = IntRange.EMPTY
@@ -57,7 +70,12 @@ internal class NovelIllustrationCache(
     private val ready = LinkedHashMap<String, Image>(16, .75f, true)
     private val sizes = mutableMapOf<String, Size>()
     private val browserLoads = mutableSetOf<String>()
+    private val offlineTempFiles = mutableSetOf<File>()
     private var closed = false
+
+    fun setOfflineToken(token: String?) {
+        currentOfflineToken = token
+    }
 
     fun retainAround(page: Int, count: Int) = synchronized(lock) {
         window = maxOf(0, page - 1)..minOf(count - 1, page + 1)
@@ -70,10 +88,13 @@ internal class NovelIllustrationCache(
     }
 
     fun prepare(page: Int, html: String, speculative: Boolean) {
+        if (offlineProvider != null) return
+        val activeBaseUrl = baseUrl ?: return
+        val activeBase = base ?: return
         synchronized(lock) { if (closed || page !in window || page in sections) return }
         val urls = parseEpubImagePage(html).images.asSequence()
-            .mapNotNull { base.resolve(it.trim())?.newBuilder()?.fragment(null)?.build()?.toString() }
-            .filter { novelResourceAllowed(it, baseUrl, chapterId) }
+            .mapNotNull { activeBase.resolve(it.trim())?.newBuilder()?.fragment(null)?.build()?.toString() }
+            .filter { novelResourceAllowed(it, activeBaseUrl, chapterId) }
             .distinct().take(SourcesPerSection).toSet()
         synchronized(lock) {
             if (closed || page !in window || page in sections) return
@@ -94,7 +115,9 @@ internal class NovelIllustrationCache(
     }
 
     fun response(page: Int, rawUrl: String): WebResourceResponse? {
-        val resource = base.resolve(rawUrl) ?: return null
+        if (offlineProvider != null) return null
+        val activeBase = base ?: return null
+        val resource = activeBase.resolve(rawUrl) ?: return null
         val isRetry = resource.queryParameter(NovelImageRetryParameter) != null
         val url = resource.newBuilder().fragment(null).removeAllQueryParameters(NovelImageRetryParameter).build().toString()
         synchronized(lock) {
@@ -107,6 +130,59 @@ internal class NovelIllustrationCache(
         // no-store empty reply and let the reader script retry locally once bytes exist.
         return WebResourceResponse("text/plain", null, 503, "Illustration pending", mapOf("Cache-Control" to "no-store"),
             ByteArrayInputStream(ByteArray(0)))
+    }
+
+    suspend fun loadOfflineIllustration(rawUrl: String, tokenOverride: String? = null): OfflineNovelResource? {
+        val provider = offlineProvider ?: return null
+        val token = tokenOverride ?: currentOfflineToken ?: return null
+        val entryPath = offlineNovelEntryPath(rawUrl, token) ?: return null
+        return withContext(Dispatchers.IO) {
+            if (synchronized(lock) { closed }) return@withContext null
+            try {
+                val resource = provider.resource(entryPath, EpubImagePixelBudget()) { ensureActive() }
+                if (!resource.mimeType.startsWith("image/")) null else resource
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    /** Writes an admitted offline ZIP image to an app-private cache file URI for ReaderIllustrationViewer without HTTP. */
+    suspend fun resolveOfflineViewerUrl(cacheDir: File, rawUrl: String, tokenOverride: String? = null): String? {
+        val resource = loadOfflineIllustration(rawUrl, tokenOverride) ?: return null
+        return withContext(Dispatchers.IO) {
+            if (synchronized(lock) { closed }) return@withContext null
+            val dir = File(cacheDir, "novel-offline-illustrations").apply { mkdirs() }
+            val ext = when (resource.mimeType) {
+                "image/jpeg" -> "jpg"
+                "image/png" -> "png"
+                "image/webp" -> "webp"
+                "image/gif" -> "gif"
+                "image/avif" -> "avif"
+                "image/svg+xml" -> "svg"
+                else -> "img"
+            }
+            val file = File(dir, "${UUID.randomUUID()}.$ext")
+            try {
+                file.writeBytes(resource.bytes)
+                val keep = synchronized(lock) {
+                    if (closed) false else { offlineTempFiles += file; true }
+                }
+                if (!keep) {
+                    file.delete()
+                    return@withContext null
+                }
+                Uri.fromFile(file).toString()
+            } catch (cancelled: CancellationException) {
+                file.delete()
+                throw cancelled
+            } catch (_: IOException) {
+                file.delete()
+                null
+            }
+        }
     }
 
     private fun request(url: String): Deferred<Image?>? {
@@ -182,10 +258,12 @@ internal class NovelIllustrationCache(
     }
 
     fun close() {
-        synchronized(lock) {
+        val toDelete = synchronized(lock) {
             closed = true
             sections.clear(); ready.clear(); sizes.clear(); browserLoads.clear(); pending.clear()
+            offlineTempFiles.toList().also { offlineTempFiles.clear() }
         }
+        toDelete.forEach { it.delete() }
         scope.cancel()
     }
 }

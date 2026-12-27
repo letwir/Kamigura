@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import li.mof.kamigura.NovelReadingMode
 import li.mof.kamigura.reader.internal.ReaderMenuHeader
 import li.mof.kamigura.reader.internal.ReaderBookmarkButton
 import li.mof.kamigura.reader.internal.ReaderBookmarkState
@@ -57,7 +58,8 @@ internal fun NovelReaderMenu(
     onOpenContents: () -> Unit = {},
     showContents: Boolean = bookmarkState != null,
     jumpBackPage: Int? = null,
-    onJumpBack: () -> Unit = {}
+    onJumpBack: () -> Unit = {},
+    onReadingMode: (NovelReadingMode) -> Unit = {}
 ) {
     val count = pages.coerceAtLeast(1)
     val currentPage = page.coerceIn(0, count - 1)
@@ -67,6 +69,8 @@ internal fun NovelReaderMenu(
     var selectedFont by remember(preferences.fontSize) { mutableIntStateOf(preferences.fontSize) }
     var jumpPage by remember(currentPage, count) { mutableIntStateOf(currentPage) }
     val writingLabels = ReaderMenuButtonLabels("Writing", listOf("Horizontal", "Vertical"),
+        ButtonGroupDefaults.ConnectedSpaceBetween)
+    val modeLabels = ReaderMenuButtonLabels("Mode", NovelReadingMode.entries.map { it.name },
         ButtonGroupDefaults.ConnectedSpaceBetween)
     val backgrounds = PageBackground.entries
     val backgroundLabels = ReaderMenuButtonLabels("Background", backgrounds.map { it.name },
@@ -90,11 +94,12 @@ internal fun NovelReaderMenu(
             ReaderMenuPanel(
                 modifier = Modifier.align(Alignment.BottomCenter).background(Color(0xCC000000))
                     .verticalScroll(rememberScrollState()).testTag("Novel reader controls").navigationBarsPadding().padding(12.dp),
-                buttons = listOf(writingLabels, backgroundLabels),
+                buttons = listOf(writingLabels, modeLabels, backgroundLabels),
                 sliderLabels = listOf("Font size")
             ) {
                 Choices(writingLabels, writingLabels.options.indices.toList(), preferences.writingStyle,
                     writingLabels.options::get, enabled, onWritingStyle)
+                Choices(modeLabels, NovelReadingMode.entries, preferences.readingMode, NovelReadingMode::name, enabled, onReadingMode)
                 Choices(backgroundLabels, backgrounds, preferences.background, PageBackground::name, enabled, onBackground)
                 Slider("Font size") {
                     ValueBubbleSlider(value = selectedFont.toFloat(),

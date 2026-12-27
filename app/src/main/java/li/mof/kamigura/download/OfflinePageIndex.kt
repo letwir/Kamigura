@@ -15,7 +15,7 @@ internal data class OfflineArchiveStamp(val length: Long, val lastModified: Long
 }
 
 internal object OfflinePageIndex {
-    private const val Version = 1
+    internal const val Version = 2
 
     @Serializable
     private data class SavedIndex(
@@ -23,7 +23,9 @@ internal object OfflinePageIndex {
         val archive: OfflineArchiveStamp,
         val pdf: Boolean,
         val pages: List<FileDimensionDto>,
-        val coverPageIndex: Int
+        val coverPageIndex: Int,
+        val novelBook: OfflineNovelBook? = null,
+        val accountKey: String = ""
     )
 
     fun fileFor(archive: File): File = File(archive.parentFile, "${archive.name}.pages.json")
@@ -36,7 +38,21 @@ internal object OfflinePageIndex {
                 Json.decodeFromString<SavedIndex>(it.readText())
             }
         }.getOrNull() ?: return null
-        if (saved.version != Version || saved.archive != stamp || saved.coverPageIndex !in saved.pages.indices) return null
+        if (saved.version != Version || saved.archive != stamp || saved.accountKey != record.accountKey) return null
+        saved.novelBook?.let { book ->
+            if (!record.isNovelEpub) return null
+            if (book.archivePath != archive.absolutePath || book.spinePaths.isEmpty() || book.spinePaths.size > 2048 ||
+                (record.pageCount > 0 && book.spinePaths.size != record.pageCount) ||
+                book.spinePaths.any { path -> runCatching { resolveEpubEntry("", path) != path }.getOrDefault(true) }) return null
+            book.coverEntryPath?.let {
+                if (!runCatching { resolveEpubEntry("", it) == it }.getOrDefault(false)) return null
+            }
+            val verified = record.serverPageMapVerified
+            return OfflineChapter(record.copy(serverPageMapVerified = verified),
+                book.spinePaths.mapIndexed { index, path -> OfflinePage.ArchiveEntry(archive.absolutePath, path, index) },
+                emptyMap(), novelBook = book.copy(serverPageMapVerified = verified))
+        }
+        if (record.isNovelEpub || saved.coverPageIndex !in saved.pages.indices) return null
 
         val pages = ArrayList<OfflinePage>(saved.pages.size)
         val dimensions = LinkedHashMap<Int, FileDimensionDto>(saved.pages.size)
@@ -63,7 +79,8 @@ internal object OfflinePageIndex {
         if (chapter.pages.isEmpty() || OfflineArchiveStamp.read(archive) != stamp) return
         val saved = SavedIndex(
             Version, stamp, chapter.pages.first() is OfflinePage.PdfPage,
-            chapter.pages.map { chapter.dimensions.getValue(it.index) }, chapter.coverPageIndex
+            if (chapter.novelBook == null) chapter.pages.map { chapter.dimensions.getValue(it.index) } else emptyList(),
+            chapter.coverPageIndex, chapter.novelBook, chapter.record.accountKey
         )
         val bytes = Json.encodeToString(saved).toByteArray()
         val target = AtomicFile(fileFor(archive))

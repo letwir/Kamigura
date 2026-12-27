@@ -20,17 +20,17 @@ import org.xml.sax.ext.DefaultHandler2
 internal const val UnsupportedOfflineEpubMessage =
     "This EPUB cannot be read offline. Only image-only manga EPUBs are supported."
 
-private fun unsupportedEpub(): Nothing = throw UnsupportedOfflineFormatException(UnsupportedOfflineEpubMessage)
+internal fun unsupportedEpub(): Nothing = throw UnsupportedOfflineFormatException(UnsupportedOfflineEpubMessage)
 
 /** One archive image per spine, including the title-page cover. Never sort or compact. */
-internal fun offlineEpubImageEntries(zip: ZipFile): List<String> {
-    val container = readEpubXml(zip, "META-INF/container.xml")
+internal fun offlineEpubImageEntries(zip: ZipFile, budget: EpubInspectionBudget = EpubInspectionBudget(zip)): List<String> {
+    val container = readEpubXml(zip, "META-INF/container.xml", budget = budget)
     val rootfiles = container.children.singleOrNull { it.name == "rootfiles" } ?: unsupportedEpub()
     val rootfile = rootfiles.children.firstOrNull {
         it.name == "rootfile" && it.attributes["media-type"] == "application/oebps-package+xml"
     } ?: unsupportedEpub()
     val opfPath = resolveEpubEntry("", rootfile.attributes["full-path"].orEmpty())
-    val opf = readEpubXml(zip, opfPath)
+    val opf = readEpubXml(zip, opfPath, budget = budget)
     if (opf.name != "package") unsupportedEpub()
     val manifest = opf.children.singleOrNull { it.name == "manifest" } ?: unsupportedEpub()
     val items = manifest.children.filter { it.name == "item" }
@@ -45,8 +45,11 @@ internal fun offlineEpubImageEntries(zip: ZipFile): List<String> {
         resolveEpubEntry(opfPath, item.attributes["href"].orEmpty())
     }
     return pagePaths.map { pagePath ->
-        val document = readEpubXml(zip, pagePath, allowHtmlDoctype = true)
+        val document = readEpubXml(zip, pagePath, allowHtmlDoctype = true, budget = budget)
         if (document.name != "html") unsupportedEpub()
+        fun stylesheetLinks(node: EpubXmlNode): Int = (if (node.name == "link" &&
+            "stylesheet" in node.attributes["rel"].orEmpty().split(' ')) 1 else 0) + node.children.sumOf { stylesheetLinks(it) }
+        if (stylesheetLinks(document) > 64) unsupportedEpub()
         val body = document.children.singleOrNull { it.name == "body" } ?: unsupportedEpub()
         val images = mutableListOf<String>()
         val hotspots = mutableListOf<String>()
@@ -54,7 +57,7 @@ internal fun offlineEpubImageEntries(zip: ZipFile): List<String> {
         if (images.size != 1) unsupportedEpub()
         if (hotspots.isNotEmpty()) {
             hotspots.forEach { if (resolveEpubEntry(pagePath, it) !in pagePaths) unsupportedEpub() }
-            validateHotspotStyles(zip, pagePath, document)
+            validateHotspotStyles(zip, pagePath, document, budget)
         }
         val imagePath = resolveEpubEntry(pagePath, images.single())
         val image = zip.getEntry(imagePath) ?: unsupportedEpub()
@@ -74,40 +77,70 @@ internal fun resolveEpubEntry(baseEntry: String, reference: String): String {
     for (segment in path.split('/')) {
         when (segment) {
             "", "." -> Unit
-            ".." -> if (segments.isEmpty()) unsupportedEpub() else segments.removeAt(segments.lastIndex)
+            ".." -> if (segments.size <= 1) unsupportedEpub() else segments.removeAt(segments.lastIndex)
             else -> segments += segment
         }
     }
     return segments.joinToString("/").takeIf { it.isNotBlank() } ?: unsupportedEpub()
 }
 
-private data class EpubXmlNode(
+internal data class EpubXmlNode(
     val name: String,
     val namespace: String,
     val attributes: Map<String, String>,
     val children: MutableList<EpubXmlNode> = mutableListOf(),
     val text: StringBuilder = StringBuilder(),
-    var hasStylesheetInstruction: Boolean = false
+    var hasStylesheetInstruction: Boolean = false,
+    val content: MutableList<Any> = mutableListOf()
 )
 
-private fun readEpubEntry(zip: ZipFile, path: String): ByteArray {
-    val entry = zip.getEntry(path) ?: unsupportedEpub()
-    if (entry.isDirectory) unsupportedEpub()
-    return zip.getInputStream(entry).use { input ->
-        val output = ByteArrayOutputStream()
-        val buffer = ByteArray(8192)
-        while (true) {
-            val count = input.read(buffer)
-            if (count < 0) break
-            if (output.size() + count > MaxEpubXmlBytes) unsupportedEpub()
-            output.write(buffer, 0, count)
+/** Shared by image inspection and novel fallback; no declared ZIP sizes are trusted. */
+class EpubInspectionBudget(private val zip: ZipFile, private val ensureActive: () -> Unit = {}) {
+    private var bytesRead = 0L
+    private var elements = 0
+    internal val documents = mutableMapOf<String, EpubXmlNode>()
+    init {
+        var count = 0
+        val names = HashSet<String>()
+        val entries = zip.entries()
+        while (entries.hasMoreElements()) {
+            checkActive()
+            val entry = entries.nextElement()
+            if (++count > 2048 || !names.add(entry.name)) unsupportedEpub()
         }
-        output.toByteArray()
+    }
+    fun checkActive() {
+        ensureActive()
+        if (Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException()
+    }
+    internal fun element() {
+        checkActive()
+        if (++elements > 100_000) unsupportedEpub()
+    }
+    fun read(path: String, limit: Int = 4 * 1024 * 1024): ByteArray {
+        checkActive()
+        val entry = zip.getEntry(path) ?: unsupportedEpub()
+        if (entry.isDirectory) unsupportedEpub()
+        return zip.getInputStream(entry).use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                checkActive()
+                val count = input.read(buffer, 0, minOf(buffer.size, limit - output.size() + 1))
+                if (count < 0) break
+                bytesRead += count
+                if (output.size().toLong() + count > limit || bytesRead > 64L * 1024 * 1024) unsupportedEpub()
+                output.write(buffer, 0, count)
+            }
+            output.toByteArray()
+        }
     }
 }
 
-private fun readEpubXml(zip: ZipFile, path: String, allowHtmlDoctype: Boolean = false): EpubXmlNode {
-    val bytes = readEpubEntry(zip, path)
+internal fun readEpubXml(zip: ZipFile, path: String, allowHtmlDoctype: Boolean = false,
+                         budget: EpubInspectionBudget = EpubInspectionBudget(zip)): EpubXmlNode {
+    budget.documents[path]?.let { return it }
+    val bytes = budget.read(path, if (allowHtmlDoctype) 2 * 1024 * 1024 else 4 * 1024 * 1024)
     var root: EpubXmlNode? = null
     val stack = mutableListOf<EpubXmlNode>()
     var doctypeSeen = false
@@ -129,7 +162,8 @@ private fun readEpubXml(zip: ZipFile, path: String, allowHtmlDoctype: Boolean = 
         }
 
         override fun startElement(uri: String, localName: String, qName: String, attributes: Attributes) {
-            if (stack.size >= 64 || !attributes.getValue("http://www.w3.org/XML/1998/namespace", "base").isNullOrBlank()) {
+            budget.element()
+            if (stack.size >= 64 || attributes.getIndex("http://www.w3.org/XML/1998/namespace", "base") >= 0) {
                 unsupportedEpub()
             }
             val values = (0 until attributes.length).associate {
@@ -137,12 +171,19 @@ private fun readEpubXml(zip: ZipFile, path: String, allowHtmlDoctype: Boolean = 
             }.toMutableMap()
             attributes.getValue(EpubXlinkNamespace, "href")?.let { values["xlink:href"] = it }
             val node = EpubXmlNode(localName, uri, values)
-            if (stack.isEmpty()) root = node else stack.last().children += node
+            if (stack.isEmpty()) root = node else {
+                stack.last().children += node
+                stack.last().content += node
+            }
             stack += node
         }
 
         override fun characters(chars: CharArray, start: Int, length: Int) {
-            stack.lastOrNull()?.text?.append(chars, start, length)
+            budget.checkActive()
+            stack.lastOrNull()?.let {
+                it.text.append(chars, start, length)
+                it.content += String(chars, start, length)
+            }
         }
 
         override fun endElement(uri: String, localName: String, qName: String) {
@@ -156,6 +197,9 @@ private fun readEpubXml(zip: ZipFile, path: String, allowHtmlDoctype: Boolean = 
         val reader = SAXParserFactory.newInstance().apply { isNamespaceAware = true }.newSAXParser().xmlReader
         reader.setFeature("http://xml.org/sax/features/external-general-entities", false)
         reader.setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+        try { reader.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+        catch (_: org.xml.sax.SAXNotRecognizedException) { /* Android uses the lexical/entity guards above. */ }
+        catch (_: org.xml.sax.SAXNotSupportedException) { /* External entities remain disabled. */ }
         reader.setProperty("http://xml.org/sax/properties/lexical-handler", handler)
         reader.contentHandler = handler
         reader.entityResolver = handler
@@ -164,7 +208,10 @@ private fun readEpubXml(zip: ZipFile, path: String, allowHtmlDoctype: Boolean = 
     } catch (_: SAXException) {
         unsupportedEpub()
     }
-    return (root ?: unsupportedEpub()).also { it.hasStylesheetInstruction = hasStylesheetInstruction }
+    return (root ?: unsupportedEpub()).also {
+        it.hasStylesheetInstruction = hasStylesheetInstruction
+        budget.documents[path] = it
+    }
 }
 
 private fun hasBareHtmlDoctype(bytes: ByteArray): Boolean {
@@ -246,7 +293,7 @@ private fun collectEpubHotspot(link: EpubXmlNode, targets: MutableList<String>) 
     targets += references
 }
 
-private fun validateHotspotStyles(zip: ZipFile, pagePath: String, node: EpubXmlNode) {
+private fun validateHotspotStyles(zip: ZipFile, pagePath: String, node: EpubXmlNode, budget: EpubInspectionBudget) {
     // Only layout-only CSS is understood here. Unknown selectors/properties fail closed:
     // presentation attributes alone cannot prove transparency when CSS/inheritance can paint.
     if (node.hasStylesheetInstruction) unsupportedEpub()
@@ -259,9 +306,8 @@ private fun validateHotspotStyles(zip: ZipFile, pagePath: String, node: EpubXmlN
     if (node.name == "link" && node.attributes["rel"].orEmpty().split(Regex("\\s+"))
             .any { it.equals("stylesheet", ignoreCase = true) }) {
         val path = resolveEpubEntry(pagePath, node.attributes["href"].orEmpty())
-        if (!isLayoutOnlyEpubCss(readEpubEntry(zip, path).toString(Charsets.UTF_8))) unsupportedEpub()
+        if (!isLayoutOnlyEpubCss(budget.read(path).toString(Charsets.UTF_8))) unsupportedEpub()
     }
-    node.children.forEach { validateHotspotStyles(zip, pagePath, it) }
+    node.children.forEach { validateHotspotStyles(zip, pagePath, it, budget) }
 }
 
-private const val MaxEpubXmlBytes = 2 * 1024 * 1024
